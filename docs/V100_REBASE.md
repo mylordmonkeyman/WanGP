@@ -1,6 +1,6 @@
 # V100 unified rebase: integration ledger and feature contract
 
-**Status:** Step 01 — upstream anchor and implementation contract; no runtime features ported or GPU tests run.  
+**Status:** Step 02 — standalone SM70 runtime policy and CPU unit tests; no kernels or GPU tests run.  
 **Target branch:** `optimization/v100-upstream-v24`  
 **Target:** Tesla V100 PCIe 32 GB (SM70), CUDA 12.8, Ubuntu 24.04, 128 GB host RAM.  
 **Recorded:** December 25, 2026 (US Central).
@@ -130,7 +130,16 @@ The following lists are derived from the pinned tree comparison, not an authoriz
 
 </details>
 
-## Runtime feature contract (target, not yet implemented)
+## Step 02: runtime policy foundation
+
+- `shared/kernels/v100_runtime.py`: immutable validated production configuration, exact logical-device SM70 probe (HIP excluded), explicit model/pipeline/actual checkpoint-format eligibility, ContextVar request and denoising stage scoping, optional request-local counters and stable fallback reasons. Its import does not import Torch, inspect CUDA, set environment variables, or register a global hook.
+- `benchmarks/v100_runtime/test_policy.py`: 23 CPU-only tests, verified under Python 3.12.16 via `python -m unittest discover -s benchmarks/v100_runtime -v`; both Python files also compiled successfully. GPU capabilities are mocked; this does not qualify real CUDA behavior.
+- The LTX model IDs are the upstream stock `ltx2_25_22B` (two_stage) and `ltx2_25_22B_distilled` (distilled) with actual resolved INT8 ConvRot storage; specialized variants and other precisions are ineligible until qualified. Hunyuan loader eligibility requires native opt-in, a 1.5 T2V/I2V architecture, normalized resolved FP16 dtype and FP16 storage; caller still audits checkpoint contents. It does not parse unrelated LTX environment settings.
+- The initial shape opt-outs default to 1 (conservative qualification) for both stages, differing deliberately from the historical fork default. Stage 2 selective FP16 is the only default group; explicit research overrides are parsed, not implicitly activated. Configuration is a lazy process snapshot on first eligible LTX request; invalid or retired flags raise, and explicit hardware flags cannot bypass SM70 or model gates. Historical empty-string aliases are not accepted as silently valid settings.
+- Future code enters `request_scope` with a verified model and real device, `denoising_stage` before graph lookup/forward, and supplies actual operand device index, graph/capture/compile/autograd/precision and operand-layout facts to `Execution`. `candidate_e_decision` with no confirmed library availability is preflight only, not ready to launch (`Decision.ready`); implicit missing-native fallback returns a reason, explicit eligible fp32rot fails. Kernel-specific dtype/layout/range/stream validation and native failure logging remain future work. Never retry after a potentially partial launch.
+- `requires_eager` is an unregistered predicate for future MMGP integration. A ContextVar is not a concurrency lock; direct Quanto interception must still be serialized/restored or replaced by a scoped hook in step 05. No production dispatcher, pipeline, model defaults, GPU code or CI workflows were changed in step 02.
+
+## Runtime feature contract (target; policy foundation implemented)
 
 - Scope model-specific optimization to LTX-2.5 Distilled/Dev INT8 ConvRot and tagged Hunyuan Video 1.5 native-FP16 T2V/I2V. Upstream behavior is authoritative elsewhere; no global dtype or hardware override.
 - Candidate E: exact SM70 and supported packed weights, FP32 scales, rotation group, shape, layout and current device; FP32 range correction and exceptional-row fallback. Implicit native build failure falls back/logs once; explicit requested mode fails clearly. No capture, graph replay, unsupported prepared operands or unsafe stream reuse. Keep original checkpoint INT8; no persistent FP16 duplicate.
@@ -145,7 +154,7 @@ The following lists are derived from the pinned tree comparison, not an authoriz
 | Step | Scope | State |
 | --- | --- | --- |
 | 01 | Pin upstream and document V100 feature contract | This commit |
-| 02 | Scoped capability, request/stage runtime dispatch and static tests | Pending |
+| 02 | Scoped capability, request/stage runtime dispatch and static tests | Implemented and CPU-tested; forward integration pending |
 | 03 | Native SM70 Candidate E, build/cache and workspace | Pending |
 | 04 | Upstream ConvRot and model routing | Pending |
 | 05 | Selective FP16 Stage 2 in LTX Dev/Distilled | Pending |

@@ -204,6 +204,21 @@ The following lists are derived from the pinned tree comparison, not an authoriz
 - Verified 9 protected implementation files byte-identical by Git blob SHA against pinned upstream: Hunyuan VAE, LTX video VAE/streaming/tiling, shared VAE tiling, attention/attention_kit, shared VAE kernels, MMGP CUDA graphs. Validation: 115 CPU tests (100 prior + 15), including actual MMGP scope/pooled/free_buffer/block gate logic with mocked graph manager, cached negative status and allowlist, prepared/dense row layouts, independent budgets and current logical device, deprecated flag warnings, NumPy-backed Hunyuan/LTX RAM piece placement, LTX 241-frame order/crop and iterator cancellation, VAE precision/byte sink and chunker preservation. Python syntax checks pass. No real V100, Torch, checkpoint, actual GPU graph capture/replay, output video/audio, or performance measurements here. No claims of numerical parity or speed on the rebased branch.
 - Optional P1/P2 remains deferred (step 09). Next core stage 10: qualification/rollout and rollback package. Respect the chosen Hunyuan profile 1, preserve existing checkpoint storage, use staged checkout and authorized idle server only, no automatic workflows or downloads.
 
+## Step 10A: staged deployment and manual qualification package
+
+- Added [V100 deployment runbook](V100_DEPLOYMENT.md) and manual helper
+  `scripts/v100_qualify.py`: isolated checkout/venv, read-only backing mounts
+  and per-file symlink checkpoint views (no hardlinks, no duplicate model
+  weights), explicit UUID-selected idle V100 checks, gated probe/synthetic
+  smokes/CLI dry-run/video, private logs and manual acceptance/rollback gates.
+  Upstream startup deletes/renames some old checkpoints; never expose the
+  writable production checkpoint directories to staging.
+- 121 CPU tests pass (115 prior + 6 staging tests); Python compile and CLI help
+  pass. No server commands, mount changes, GPU tests, actual checkpoint audits,
+  new model downloads, deployment or service changes executed here. Step 10B
+  is the actual authorized mdsserver qualification; do not promote before
+  G0–G4. Native Hunyuan profile 1 remains fixed, optional steps 09/11 deferred.
+
 ## Runtime feature contract (target; scoped Candidate E and selective FP16 integrated)
 
 - Scope model-specific optimization to LTX-2.5 Distilled/Dev INT8 ConvRot and tagged Hunyuan Video 1.5 native-FP16 T2V/I2V. Upstream behavior is authoritative elsewhere; no global dtype or hardware override.
@@ -227,7 +242,7 @@ The following lists are derived from the pinned tree comparison, not an authoriz
 | 07 | LightX2V and model-scoped profile | Integrated; synthetic CPU tests pass; real adapter/runtime qualification pending |
 | 08 | Upstream VAE, chunker and safe graph policy integration | Integrated; CPU mock regressions pass; GPU qualification pending |
 | 09 | Optional reimplementation P1/P2 | Deferred |
-| 10 | Full unified V100 qualification and deployment/rollback package | Pending |
+| 10 | Full unified V100 qualification and deployment/rollback package | 10A staging package implemented; 10B real hardware gates pending |
 | 11 | Optional graph-safe Candidate E replay | Deferred |
 
 - G0 CPU/static: compile/lint, flag/capability tests, schema/shape/layout audit, unchanged unrelated routes, exception restoration, explicit profile override.

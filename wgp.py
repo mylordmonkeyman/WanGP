@@ -4470,9 +4470,20 @@ def hold_main_profile(profile, keep=()):
         offload_registry.release_all([name for name in offload_registry.registered_names() if name not in keep])
 
 
-def compute_profile(override_profile, output_type="video", main=False):
+def compute_profile(override_profile, output_type="video", main=False, *, model_type=None):
     if main and main_profile_hold is not None: return main_profile_hold
-    return override_profile if override_profile != -1 else get_default_profile(output_type)
+    if override_profile != -1: return override_profile
+    default = get_default_profile(output_type)
+    if model_type is None:
+        return default
+    from shared.hunyuan15_fp16_profile import resolve_profile
+    # Upstream resets force_profile_no after assigning the CLI value to the
+    # global defaults. Preserve explicit --profile precedence for this model.
+    cli_profile = force_profile_no if force_profile_no >= 0 else float(args.profile)
+    # Use the selected registered definition in both load and cache checks;
+    # runtime-derived definitions/config groups must not change this default.
+    return resolve_profile(override_profile, cli_profile, output_type,
+                           get_base_model_type(model_type), get_model_def(model_type) or {}, default)
 
 
 def compute_compile(override_compile, default_compile):
@@ -4808,7 +4819,7 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
 
 
     check_download_cancelled(gen)
-    profile = 0 if extension is not None else compute_profile(override_profile, output_type, main=track_as_main)
+    profile = 0 if extension is not None else compute_profile(override_profile, output_type, main=track_as_main, model_type=model_type)
     if extension is None and model_def.get("camera_guide"):
         # Profile 4+ transfers one part at a time, so only a manual preload applies there.
         model_kwargs["vram_preload"] = preload_budget(output_type) > 0 or (profile != 4.5 and dynamic_preload(profile, output_type))
@@ -8135,7 +8146,7 @@ def generate_media(
     if new_model_vae_upsampling:
         model_kwargs.update(upsampler_api.model_load_kwargs_for_vae_upsampling(spatial_upsampling, base_model_type, model_def, image_mode))
     output_type = get_profile_type_for_model(model_type, image_mode)
-    profile = compute_profile(override_profile, output_type, main=True)
+    profile = compute_profile(override_profile, output_type, main=True, model_type=model_type)
     compilation = compute_compile(override_values.get("compilation", ""), compile)
     if model_type != transformer_type or reload_needed or profile != loaded_profile or config != loaded_config or compilation != loaded_compile or compute_quantization(override_values) != loaded_quantization:
         if saver is not None and saver.pending() and nvenc_in_use(server_config.get("video_output_codec", None)):

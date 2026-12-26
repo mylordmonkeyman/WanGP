@@ -20,7 +20,7 @@ def _unique_pairs(pairs):
     return result
 
 
-def read_header(path, *, native_fp16=False):
+def read_header(path, *, native_fp16=False, return_metadata=False):
     """Read only metadata; native mode verifies dense FP16 storage and offsets."""
     path = Path(path)
     if path.suffix != ".safetensors" or "-of-" in path.name:
@@ -64,7 +64,7 @@ def read_header(path, *, native_fp16=False):
         end = stop
     if not header or path.stat().st_size != 8 + size + end:
         raise ValueError("Empty or truncated/oversized safetensors payload")
-    return header
+    return (header, metadata) if return_metadata else header
 
 
 def normalize(state):

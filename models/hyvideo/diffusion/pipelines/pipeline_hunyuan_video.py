@@ -1691,10 +1691,10 @@ class HunyuanVideoPipeline(DiffusionPipeline):
                                 text_states=prompt_embeds[j].unsqueeze(0),  # [2, 256, 4096]
                                 text_mask=prompt_mask[j].unsqueeze(0),  # [2, 256]
                                 text_states_2=None if prompt_embeds_2 is None else prompt_embeds_2[j].unsqueeze(0) ,  # [2, 768]
-                                ref_latents=ref_latents[j].unsqueeze(0),
+                                ref_latents=None if ref_latents is None else ref_latents[j].unsqueeze(0),
                                 freqs_cos=freqs_cis[0],  # [seqlen, head_dim]
                                 freqs_sin=freqs_cis[1],  # [seqlen, head_dim]
-                                guidance=guidance_expand,
+                                guidance=None if guidance_expand is None else guidance_expand[j:j+1],
                                 pipeline=self,
                                 x_id=j,
                                 step_no=i,
@@ -1702,8 +1702,8 @@ class HunyuanVideoPipeline(DiffusionPipeline):
                                 audio_prompts=audio_prompts[j].unsqueeze(0) if audio_prompts!=None else None,
                                 audio_strength=audio_strength,
                                 vision_states= vision_states,
-                                byt5_text_states=byt5_embeddings[j].unsqueeze(0),
-                                byt5_text_mask=byt5_masks[j].unsqueeze(0),
+                                byt5_text_states=None if byt5_embeddings is None else byt5_embeddings[j].unsqueeze(0),
+                                byt5_text_mask=None if byt5_masks is None else byt5_masks[j].unsqueeze(0),
                                 timesteps_r=timesteps_r,
                                 callback = callback,
                             )

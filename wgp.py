@@ -8214,7 +8214,9 @@ def generate_media(
     offload.shared_state["_sol3_tau"] = float(sol3_tau) if attn == "sol3" and sol3_tau is not None else None
     offload.shared_state["_attention"] =  attn
     offload.shared_state["_sage_v_scaling"] = model_def.get("sage_v_scaling", False)
-    device_mem_capacity = torch.cuda.get_device_properties(0).total_memory / 1048576
+    # The stream VAE's allocator, capability probe and mem_get_info use the
+    # current CUDA device. Budget that same logical GPU, not always GPU 0.
+    device_mem_capacity = torch.cuda.get_device_properties(None).total_memory / 1048576
     if  hasattr(wan_model, "vae") and hasattr(wan_model.vae, "get_VAE_tile_size"):
         get_tile_size = wan_model.vae.get_VAE_tile_size
         try:

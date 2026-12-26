@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Sequence
 
@@ -86,6 +87,8 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--listen", action="store_true", help="Server accessible on local network")
     add("--attention", type=str, default="", help="attention mode")
     add("--vae-config", type=str, default="", help="vae config mode")
+    add("--hunyuan15-vae-384", action=argparse.BooleanOptionalAction, default=None,
+        help="Deprecated compatibility flag (ignored); use --vae-config for the upstream VAE VRAM budget")
     add("--process", type=str, default="", help="Process a saved queue (.zip) or settings file (.json) without launching the web UI")
     add("--offline", action="store_true", help="Never download anything: use only the files already on this computer; a missing file stops the operation with an error")
     add("--no-deepy-scheduler", action="store_true", help="Do not run Deepy's scheduled jobs in this WanGP (another one using the same Deepy sessions folder can run them)")
@@ -110,6 +113,11 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--merge-catalog", action="store_true", help="Merge plugins_local.json into plugins.json and remove plugins_local.json")
 
     args = parser.parse_args(argv)
+    if (args.hunyuan15_vae_384 is not None or os.environ.get("HUNYUAN15_P3C_TRACE") == "1"
+            or os.environ.get("HUNYUAN15_P3C_SPATIAL_TILE")):
+        print("WARNING: legacy Hunyuan VAE tile overrides are ignored; use --vae-config "
+              "(upstream independent streamed encode/decode VRAM budget). "
+              "Old fixed-tile output is not reproduced.", file=sys.stderr)
     if args.llm_io:
         from shared.llm_io import configure_llm_io
 

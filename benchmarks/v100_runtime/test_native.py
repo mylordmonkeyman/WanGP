@@ -133,6 +133,22 @@ class NativeTests(unittest.TestCase):
             self.assertIsNone(self.native._resolve(self.config)[0])
             build.assert_called_once()
 
+    def test_graph_failure_read_is_nonbuilding_and_configuration_scoped(self):
+        with patch.object(self.native, "_native_library",side_effect=FileNotFoundError("missing")) as build:
+            self.assertFalse(self.native.native_failure_cached(self.config))
+            build.assert_not_called()
+            self.native._resolve(self.config)
+            self.assertTrue(self.native.native_failure_cached(self.config))
+            self.assertFalse(self.native.native_failure_cached(rt.RuntimeConfig(native_library="other")))
+            build.assert_called_once()
+
+    def test_dense_chunk_rows_and_reject_prepared_subclass(self):
+        self.x=Tensor((2,33,2048),"bf16",self.device,contiguous=False)
+        self.assertEqual(self.native._operands(self.x,self.weight,None,256,self.config)[2:],(66,2048,2048))
+        class Prepared(Tensor): pass
+        self.x=Prepared((64,2048),"bf16",self.device)
+        self.assertIsNone(self.native._operands(self.x,self.weight,None,256,self.config))
+
     def test_workspace_disabled_oversize_capture_other_stream(self):
         self.assertIsNone(self.pool.try_acquire(64,2048,2048,self.device,self.stream,config=rt.RuntimeConfig(workspace=False)))
         self.assertIsNone(self.pool.try_acquire(8192,16384,4096,self.device,self.stream,config=self.config))

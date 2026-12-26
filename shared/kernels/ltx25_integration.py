@@ -58,14 +58,29 @@ def bind_loaded_transformer(model_type, architecture, pipeline, transformer):
 def _candidate_eager():
     """MMGP calls this before BOTH graph cache lookup and capture."""
     request = runtime.current_request()
-    if request is None or request.owner is None or not request.device.sm70:
+    if (request is None or request.owner is None or not request.device.sm70
+            or runtime.current_stage() not in runtime.STAGES):
         return False
     from shared.kernels import int8_backend
     candidate = int8_backend.v100_candidate_allowed(request.config)
     selective = int8_backend.v100_selective_allowed(request.config)
+    # A confirmed implicit prelaunch failure is permanent for this process.
+    # Never build/probe the library in a graph gate; keep unknown and explicit
+    # requests eager. Selective remains an independent reason to be eager.
+    if candidate and not request.config.candidate_explicit:
+        from shared.kernels import ltx25_cublas_sm70
+        candidate = not ltx25_cublas_sm70.native_failure_cached(request.config)
     return runtime.requires_eager(
         approximate_allowed=candidate or selective, candidate=candidate, selective=selective,
     )
+
+
+def _candidate_graph_gate():
+    """Scope-level gate before graph-pool preparation, free buffers and replay.
+
+    The per-block eager check remains necessary for the actual operator policy.
+    """
+    return "V100 LTX-2.5 eager GEMM route" if _candidate_eager() else None
 
 
 @contextmanager
@@ -79,8 +94,10 @@ def generation_scope(binding, device):
     with runtime.request_scope(model, device, owner=owner, diagnostics=diagnostics) as request:
         if request.device.sm70 and request.model.ltx:
             from mmgp import cuda_graphs
-            # Upstream register_eager is idempotent. No graph keys or caches
-            # are changed; other model/stage calls retain upstream routing.
+            # The scope gate also covers is_enabled/free_buffer/pooled, before
+            # any graph scratch storage is resumed or borrowed. Per-block
+            # eager protects cache lookup even when a gate was read earlier.
+            cuda_graphs.register_gate(_candidate_graph_gate)
             cuda_graphs.register_eager(_candidate_eager)
         try:
             yield request

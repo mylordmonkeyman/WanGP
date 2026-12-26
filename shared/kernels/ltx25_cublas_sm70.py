@@ -123,6 +123,18 @@ def _resolve(config):
         return _NATIVE[key]
 
 
+def native_failure_cached(config):
+    """Read-only preflight state; never import a DLL/build at graph entry.
+
+    The negative result is immutable until process restart. An explicit
+    request must still reach its normal eligible-operation error.
+    """
+    key = (config.native_library, config.auto_build)
+    with _NATIVE_LOCK:
+        entry = _NATIVE.get(key)
+        return entry is not None and entry[0] is None
+
+
 def _plain(tensor):
     return type(tensor) is torch.Tensor and tensor.layout == torch.strided
 

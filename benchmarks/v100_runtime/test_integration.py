@@ -40,9 +40,9 @@ class IntegrationTests(unittest.TestCase):
         self.torch = NS(compiler=NS(is_compiling=lambda: False),
                         is_autocast_enabled=lambda _device: False)
         self.graphs = NS(recording=Mock(return_value=False), capturing=Mock(return_value=False),
-                         register_eager=Mock())
+                         register_eager=Mock(), register_gate=Mock())
         self.offload = NS(lora_active=Mock(return_value=False))
-        self.native = NS(maybe_linear=Mock(return_value="candidate"))
+        self.native = NS(maybe_linear=Mock(return_value="candidate"), native_failure_cached=Mock(return_value=False))
         self.backend = extract("shared/kernels/int8_backend.py",
                                {"v100_candidate_allowed","v100_selective_allowed","maybe_v100_convrot","_v100_additive_lora_only"},
                                {"torch": self.torch, "kernel_policy": self.policy, "_selection": "auto"})
@@ -116,6 +116,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse(integ._candidate_eager())
         self.assertIsNone(rt.current_request())
         self.graphs.register_eager.assert_called_once_with(integ._candidate_eager)
+        self.graphs.register_gate.assert_called_once_with(integ._candidate_graph_gate)
 
     def test_selective_eager_even_when_candidate_off(self):
         config = replace(self.config,candidate_mode="off")
@@ -128,6 +129,28 @@ class IntegrationTests(unittest.TestCase):
                 self.assertFalse(integ._candidate_eager())
         with rt.request_scope(MODEL,"cuda:1",config=replace(config,fp16_enabled=False),owner=self.owner),rt.denoising_stage("stage2"):
             self.assertFalse(integ._candidate_eager())
+
+    def test_cached_implicit_failure_restores_only_safe_graph_stages(self):
+        self.native.native_failure_cached.return_value = True
+        with rt.request_scope(MODEL,"cuda:1",config=self.config,owner=self.owner):
+            with rt.denoising_stage("stage1"):
+                self.assertFalse(integ._candidate_eager())
+                self.assertIsNone(integ._candidate_graph_gate())
+            with rt.denoising_stage("stage2"):
+                self.assertTrue(integ._candidate_eager())
+                self.assertIsNotNone(integ._candidate_graph_gate())
+        with rt.request_scope(MODEL,"cuda:1",config=replace(self.config,candidate_explicit=True),owner=self.owner),rt.denoising_stage("stage1"):
+            self.assertTrue(integ._candidate_eager())
+            self.assertIsNotNone(integ._candidate_graph_gate())
+
+    def test_selective_allowlist_excludes_unlisted_stage(self):
+        config=replace(self.config,candidate_mode="off",fp16_groups=rt.GROUPS,
+                       fp16_allow_shapes=frozenset({("stage2",64,2048,2048)}))
+        with rt.request_scope(MODEL,"cuda:1",config=config,owner=self.owner):
+            with rt.denoising_stage("stage1"):
+                self.assertIsNone(integ._candidate_graph_gate())
+            with rt.denoising_stage("stage2"):
+                self.assertIsNotNone(integ._candidate_graph_gate())
 
     def test_nested_unrelated_masks_owner(self):
         with rt.request_scope(MODEL,"cuda:1",config=self.config,owner=self.owner),rt.denoising_stage("stage1"):

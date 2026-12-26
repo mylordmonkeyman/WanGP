@@ -461,5 +461,8 @@ def requires_eager(*, approximate_allowed: bool, candidate=True, selective=True)
             or not request.device.sm70 or request.config is None or stage not in STAGES):
         return False
     config = request.config
-    return ((candidate and config.candidate_mode != "off") or
-            (selective and config.fp16_enabled and any(x.startswith(stage + ":") for x in config.fp16_groups)))
+    selective_stage = (selective and config.fp16_enabled
+                       and any(x.startswith(stage + ":") for x in config.fp16_groups)
+                       and (not config.fp16_allow_shapes
+                            or any(shape[0] == stage for shape in config.fp16_allow_shapes)))
+    return (candidate and config.candidate_mode != "off") or selective_stage

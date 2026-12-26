@@ -179,8 +179,13 @@ class Inference(object):
         torch.set_grad_enabled(False)
         text_len = 512
         latent_channels = 16
-        precision = "bf16"
-        dtype =torch.bfloat16
+        from .checkpoint_formats import native_fp16_header, transformer_preprocessor
+        native_header = native_fp16_header(model_filepath, model_type, base_model_type,
+                                            model_def, dtype, quantizeTransformer,
+                                            save_quantized, device, torch_api=torch)
+        native_fp16 = native_header is not None
+        precision = "fp16" if native_fp16 else "bf16"
+        dtype = torch.float16 if native_fp16 else torch.bfloat16
         vae_precision = "fp32" if VAE_dtype == torch.float32 else "bf16" 
         embedded_cfg_scale = 6
         filepath = model_filepath[0]
@@ -261,9 +266,16 @@ class Inference(object):
 
         source =  model_def.get("source", None)
         model.mixed_precision = mixed_precision_transformer
+        if native_fp16:
+            model.native_fp16 = True
+            for block in list(model.double_blocks) + list(model.single_blocks):
+                block.native_fp16 = True
         def pre_load_callback(model):
             model.lock_layers_dtypes(torch.float32 if model.mixed_precision else dtype)
         kwargs_light = dict(do_quantize= quantizeTransformer and not save_quantized, pinToMemory = pinToMemory, partialPinning = partialPinning, writable_tensors=False, default_dtype=dtype, pre_load_callback=pre_load_callback)
+        if native_fp16:
+            kwargs_light["preprocess_sd"] = transformer_preprocessor(model, native_header, torch.float16)
+            print("EXPERIMENTAL Hunyuan 1.5 native FP16: validated checkpoint metadata (GPU quality not qualified)")
         if source is not None:
             from wgp import save_model
             offload.load_model_data(model, fl.locate_file(source),  **kwargs_light)

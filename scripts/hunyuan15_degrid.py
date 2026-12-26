@@ -10,6 +10,12 @@ import json
 from pathlib import Path
 import subprocess
 import time
+import sys
+
+# Support direct script execution from a checkout as well as python -m.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from shared.hunyuan15_degrid import PhaseDegrid
 
 import numpy as np
 from scipy.ndimage import gaussian_filter, uniform_filter
@@ -63,32 +69,6 @@ class Degrid:
         return np.clip(np.rint(luma.astype(np.float32) - strength * correction),
                        0, 255).astype(np.uint8)
 
-
-class PhaseDegrid:
-    """Estimate the complete local 8x8 phase template (all harmonics).
-
-    This deliberately stronger diagnostic has no per-frequency gate. It
-    may suppress real phase-coherent detail, so keep it opt-in.
-    """
-    def __init__(self, height, width, max_delta=16.0):
-        self.height = height
-        self.width = width
-        self.max_delta = max_delta
-
-    def estimate(self, luma):
-        a = luma.astype(np.float32)
-        hp = a - gaussian_filter(a, 3.0, mode="reflect")
-        h, w = self.height, self.width
-        hp = np.pad(hp, ((0, (-h) % 8), (0, (-w) % 8)), mode="reflect")
-        ph, pw = hp.shape
-        phases = hp.reshape(ph//8, 8, pw//8, 8)
-        # Smooth spatially over neighboring 8x8 cells but never across
-        # phase indices. Subtract the local phase-independent component.
-        phase = gaussian_filter(phases, sigma=(1.5, 0, 1.5, 0), mode="reflect")
-        phase -= phase.mean((1, 3), keepdims=True)
-        return np.clip(phase.reshape(ph, pw)[:h, :w], -self.max_delta, self.max_delta)
-
-    apply = staticmethod(Degrid.apply)
 
 
 def self_test():

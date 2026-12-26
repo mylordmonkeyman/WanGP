@@ -780,6 +780,12 @@ class HunyuanVideoSampler(Inference):
         **kwargs,
     ):
 
+        degrid_strength = 0.0
+        if self.hunyuan_1_5 and frame_num > 1:
+            from shared.hunyuan15_degrid import resolve_strength
+            degrid_strength = resolve_strength(
+                self.hunyuan_1_5, getattr(self.model, "lightx2v_fp16_distilled", False))
+
         if VAE_tile_size != None:
             if self.hunyuan_1_5:
                 self.vae.set_tile_sample_min_size(
@@ -1111,6 +1117,17 @@ class HunyuanVideoSampler(Inference):
         if samples == None:
             return None
         samples = samples.squeeze(0)
+
+        # Native decoded video bytes, before WanGP upsampling/encoding.
+        # Images, latents and non-Hunyuan model families remain unchanged.
+        if degrid_strength and samples.ndim == 4 and samples.shape[1] > 1:
+            if (samples.dtype == torch.uint8 and samples.device.type == "cpu"
+                    and samples.shape[0] == 3 and min(samples.shape[2:]) >= 8):
+                from shared.hunyuan15_degrid import apply_rgb_video
+                print(f"[HY15_DEGRID] phase correction strength={degrid_strength:g}")
+                apply_rgb_video(samples.numpy(), degrid_strength)
+            else:
+                print("[HY15_DEGRID] skipped: expected CPU uint8 RGB video")
 
         return samples
 

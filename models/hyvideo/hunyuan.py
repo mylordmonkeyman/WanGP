@@ -268,6 +268,10 @@ class Inference(object):
         model.mixed_precision = mixed_precision_transformer
         if native_fp16:
             model.native_fp16 = True
+            model.lightx2v_fp16_distilled = (
+                model_type == "hunyuan15_v100_t2v_480_lightx2v_4step_fp16_experiment"
+                and base_model_type == "hunyuan_1_5_t2v"
+            )
             for block in list(model.double_blocks) + list(model.single_blocks):
                 block.native_fp16 = True
         def pre_load_callback(model):
@@ -881,10 +885,19 @@ class HunyuanVideoSampler(Inference):
         # ========================================================================
         # Scheduler
         # ========================================================================
+        lightx2v_scheduler = (
+            getattr(self.model, "lightx2v_fp16_distilled", False)
+            and os.environ.get("WAN2GP_HUNYUAN15_LIGHTX2V_SCHEDULER", "0") == "1"
+        )
+        if lightx2v_scheduler:
+            if sampling_steps != 4 or shift != 9.0 or guide_scale != 1.0:
+                raise ValueError("LightX2V FP16 scheduler experiment requires 4 steps, shift 9, CFG 1")
+            print("[HY15_LIGHTX2V] reference schedule and FP16 latent rounding enabled")
         scheduler = FlowMatchDiscreteScheduler(
             shift=shift,
             reverse=True,
-            solver="euler"
+            solver="euler",
+            lightx2v_fp16_distill=lightx2v_scheduler,
         )
         self.pipeline.scheduler = scheduler
 

@@ -74,6 +74,7 @@ class FlowMatchDiscreteScheduler(SchedulerMixin, ConfigMixin):
         reverse: bool = True,
         solver: str = "euler",
         n_tokens: Optional[int] = None,
+        lightx2v_fp16_distill: bool = False,
     ):
         sigmas = torch.linspace(1, 0, num_train_timesteps + 1)
 
@@ -140,8 +141,18 @@ class FlowMatchDiscreteScheduler(SchedulerMixin, ConfigMixin):
         """
         self.num_inference_steps = num_inference_steps
         
-        sigmas = torch.linspace(1, 0, num_inference_steps + 1, device=device)
-        sigmas = self.sd3_time_shift(sigmas)
+        if self.config.lightx2v_fp16_distill:
+            # The LightX2V Hunyuan 1.5 DMD2 schedule selects unshifted
+            # training indices 1000, 750, 500, 250, plus terminal zero.
+            # Build the shifted grid on CPU as in the reference scheduler.
+            if (num_inference_steps != 4 or self.config.num_train_timesteps != 1000
+                    or not self.config.reverse or self.config.shift != 9.0):
+                raise ValueError("LightX2V FP16 experiment requires 4 steps, shift 9 and reverse flow")
+            grid = torch.linspace(1, 0, 1001, dtype=torch.float32, device="cpu")
+            sigmas = self.sd3_time_shift(grid)[[0, 250, 500, 750, 1000]]
+        else:
+            sigmas = torch.linspace(1, 0, num_inference_steps + 1, device=device)
+            sigmas = self.sd3_time_shift(sigmas)
 
         if not self.config.reverse:
             sigmas = 1 - sigmas
@@ -233,12 +244,26 @@ class FlowMatchDiscreteScheduler(SchedulerMixin, ConfigMixin):
             self._init_step_index(timestep)
 
         # Upcast to avoid precision issues when computing prev_sample
+        sample_dtype = sample.dtype
         sample = sample.to(torch.float32)
 
         dt = self.sigmas[self.step_index + 1] - self.sigmas[self.step_index]
 
         if self.config.solver == "euler":
-            prev_sample = sample + model_output.to(torch.float32) * dt
+            if self.config.lightx2v_fp16_distill:
+                # Reference DMD2 update: x0 = x - sigma * flow, then add
+                # the next noise level along the same flow. Adapt its BF16
+                # latent rounding to FP16 for Volta, preserving the caller's
+                # buffer dtype (including FP32 mixed-precision pipelines).
+                flow = model_output.to(torch.float32)
+                sigma = self.sigmas[self.step_index].item()
+                prev_sample = sample - sigma * flow
+                if self.step_index < self.num_inference_steps - 1:
+                    sigma_next = self.sigmas[self.step_index + 1].item()
+                    prev_sample = prev_sample + sigma_next * flow
+                prev_sample = prev_sample.to(torch.float16).to(sample_dtype)
+            else:
+                prev_sample = sample + model_output.to(torch.float32) * dt
         else:
             raise ValueError(
                 f"Solver {self.config.solver} not supported. Supported solvers: {self.supported_solver}"

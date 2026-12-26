@@ -1,6 +1,6 @@
 # V100 unified rebase: integration ledger and feature contract
 
-**Status:** Step 02 — standalone SM70 runtime policy and CPU unit tests; no kernels or GPU tests run.  
+**Status:** Step 03 — SM70 CUDA source, scoped bindings and workspace ported; CPU tests pass; CUDA build and GPU tests pending.  
 **Target branch:** `optimization/v100-upstream-v24`  
 **Target:** Tesla V100 PCIe 32 GB (SM70), CUDA 12.8, Ubuntu 24.04, 128 GB host RAM.  
 **Recorded:** December 25, 2026 (US Central).
@@ -58,7 +58,7 @@ Start at upstream and transplant the minimum semantic changes, in focused commit
 
 | Feature and source | Proposed integration | Status | Acceptance / deviation |
 | --- | --- | --- | --- |
-| Candidate E SM70: `benchmarks/ltx25_convrot/ltx25_cublas_e.cu`, `shared/kernels/ltx25_cublas_sm70.py` (LTX anchor) | Preserve native source, build/cache and ctypes bindings; use exact SM70 capability. | Pending (03) | CUDA 12.8 SM70 build and real dispatch; no permanent expanded FP16 weights. |
+| Candidate E SM70: `benchmarks/ltx25_convrot/ltx25_cublas_e.cu`, `shared/kernels/ltx25_cublas_sm70.py` (LTX anchor) | Preserve native source, build/cache and ctypes bindings; use exact SM70 capability. | Ported (03), G1 pending | CUDA 12.8 SM70 build and real dispatch; no permanent expanded FP16 weights. |
 | Vector8 cast, FP32 radix-4 Hadamard, fused scale/range/output; `shared/kernels/ltx25_workspace_sm70.py` | Original production math, bounded scratch and stream ownership. | Pending (03) | Finite/exceptional-row tests, exact parity for exact-only refactors, no stale scratch. |
 | ConvRot native adapter: `shared/qtypes/int8_convrot.py`, `shared/kernels/int8_backend.py`, `models/ltx2/ltx2_handler.py` | Narrow eligible dense hook to current upstream; retain column/row-offset, fused/routed, LoRA and graph-aware APIs. | Pending (04) | Nonzero Candidate E dispatch on LTX and valid fallback on incompatible paths; no double quantization or LoRA. |
 | Shape 4096×2048 (both stages) | Retain independent stage opt-outs. | Pending (04) | Prior 15/15 strict per-GEMM failures. Start qualification with both opt-outs on; enable only with documented quality review. |
@@ -139,7 +139,16 @@ The following lists are derived from the pinned tree comparison, not an authoriz
 - Future code enters `request_scope` with a verified model and real device, `denoising_stage` before graph lookup/forward, and supplies actual operand device index, graph/capture/compile/autograd/precision and operand-layout facts to `Execution`. `candidate_e_decision` with no confirmed library availability is preflight only, not ready to launch (`Decision.ready`); implicit missing-native fallback returns a reason, explicit eligible fp32rot fails. Kernel-specific dtype/layout/range/stream validation and native failure logging remain future work. Never retry after a potentially partial launch.
 - `requires_eager` is an unregistered predicate for future MMGP integration. A ContextVar is not a concurrency lock; direct Quanto interception must still be serialized/restored or replaced by a scoped hook in step 05. No production dispatcher, pipeline, model defaults, GPU code or CI workflows were changed in step 02.
 
-## Runtime feature contract (target; policy foundation implemented)
+## Step 03: native Candidate E and bounded workspace
+
+- Ported the pinned LTX source `benchmarks/ltx25_convrot/ltx25_cublas_e.cu` with the original radix-4 rotation, exact vector4/vector8 INT8-to-FP16 casts, power-of-two row guard, FP32 cuBLAS accumulation, exceptional-row FP32 dot product, fused FP16/BF16 output and opt-in shape-specific Algo2. Changed only host handle selection/lifetime (thread-local, device-indexed, shared between algorithms); thread-exit handle destruction may synchronize, but no explicit per-linear host synchronization. The original device arithmetic is unchanged.
+- `shared/kernels/ltx25_cublas_sm70.py`: request/stage-scoped eligibility, exact explicit device, actual packed-weight qtype/axis/group/shape/layout/dtype/scale and bias checks, vector alignment, no autograd/compile/capture/replay or strict precision bypass. Caller must furnish the upstream precision policy, graph replay state and producer-stream ordering; this does not install a hook. Binds all native ABI symbols before launch; failures are cached/logged once per library configuration, implicit fallback is prelaunch only, explicit eligible mode errors. Native compile is lazy, offline, locked, SM70 only, and atomically cached by source, resolved nvcc path/version, flags and Torch CUDA version. Explicit supplied libraries must be compatible with this source/ABI. No import-time environment mutation or global phase.
+- `shared/kernels/ltx25_workspace_sm70.py`: one default-stream pool per logical GPU; request config determines the retained scratch cap (96 MiB default). Oversize, nondefault or concurrent lease misses use fresh current-stream scratch. Cap excludes transient growth overlap, rotated FP32 activations, cuBLAS internal scratch, and the per-linear transient FP16 weight (at most 128 MiB). External tensors record the consuming stream for allocator lifetime; producer ordering still belongs to caller. The dense Torch Hadamard alternatives are conservatively default-stream-only until their upstream constant cache is qualified on other streams. No persistent FP16 weight copies or shared output views.
+- Removed the old global per-stage counters, import-time env parsing and atexit GPU scalar reads. Request-local policy diagnostics exist from step 02; the optional CUDA slow-row count remains available to manual tests (null for production); richer performance/census instrumentation can follow with G1/G4 testing. Both risky 4096×2048 stage opt-outs remain on by default.
+- Validation: Python compilation and 37 CPU-only tests (23 policy + 14 native/workspace mocked checks), including bound signatures, missing library caching, implicit/explicit fallback, alignment, capture and lease handling. No Torch or nvcc installed in this execution environment; no CUDA compilation, real numerical result or timing is claimed. New manual synthetic test `python -m benchmarks.v100_runtime.smoke_native --device cuda:0` is intentionally not run automatically; use the actual explicit V100 index when idle. It checks row flags, exceptional/ordinary output and independent output ownership for FP16/BF16; its synthetic 1% relative-L2 threshold is not a checkpoint or video quality gate.
+- Step 04 must wire the upstream dense ConvRot and LTX graph/phase scopes carefully; upstream dispatcher, model handlers and pipeline code remain unmodified here.
+
+## Runtime feature contract (target; policy and native backend implemented)
 
 - Scope model-specific optimization to LTX-2.5 Distilled/Dev INT8 ConvRot and tagged Hunyuan Video 1.5 native-FP16 T2V/I2V. Upstream behavior is authoritative elsewhere; no global dtype or hardware override.
 - Candidate E: exact SM70 and supported packed weights, FP32 scales, rotation group, shape, layout and current device; FP32 range correction and exceptional-row fallback. Implicit native build failure falls back/logs once; explicit requested mode fails clearly. No capture, graph replay, unsupported prepared operands or unsafe stream reuse. Keep original checkpoint INT8; no persistent FP16 duplicate.
@@ -155,7 +164,7 @@ The following lists are derived from the pinned tree comparison, not an authoriz
 | --- | --- | --- |
 | 01 | Pin upstream and document V100 feature contract | This commit |
 | 02 | Scoped capability, request/stage runtime dispatch and static tests | Implemented and CPU-tested; forward integration pending |
-| 03 | Native SM70 Candidate E, build/cache and workspace | Pending |
+| 03 | Native SM70 Candidate E, build/cache and workspace | Ported; CPU tests pass; GPU build/qualification pending |
 | 04 | Upstream ConvRot and model routing | Pending |
 | 05 | Selective FP16 Stage 2 in LTX Dev/Distilled | Pending |
 | 06 | Native FP16 Hunyuan transformer/checkpoints | Pending |

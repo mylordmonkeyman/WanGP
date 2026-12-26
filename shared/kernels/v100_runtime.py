@@ -249,6 +249,14 @@ class Diagnostics:
             return {f"{op}:{reason}": count for (op, reason), count in self._counts.items()}
 
 
+@dataclass
+class SelectiveGuard:
+    """Per-generation shape state only; never retain tensors or weights."""
+    checked: set[tuple] = field(default_factory=set)
+    blocked: set[tuple] = field(default_factory=set)
+    lock: Lock = field(default_factory=Lock, repr=False)
+
+
 @dataclass(frozen=True)
 class Request:
     model: Model
@@ -256,6 +264,7 @@ class Request:
     config: RuntimeConfig | None
     diagnostics: Diagnostics | None = None
     owner: object | None = None  # identity token, never a model/module reference
+    selective_guard: SelectiveGuard = field(default_factory=SelectiveGuard, compare=False, repr=False)
 
 
 _request: ContextVar[Request | None] = ContextVar("wangp_v100_request", default=None)
@@ -441,7 +450,7 @@ def selective_fp16_decision(state: Execution, *, op: str, m: int, n: int, k: int
 
 
 def requires_eager(*, approximate_allowed: bool, candidate=True, selective=True) -> bool:
-    """Future per-model graph policy hook, to be bound before capture/lookup.
+    """Per-model graph policy predicate, checked before capture/lookup.
 
     Conservative for eligible LTX stages because shapes aren't known yet.
     Callers select only the implemented routes when registering an eager check.

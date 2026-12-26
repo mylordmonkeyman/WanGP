@@ -44,9 +44,10 @@ class IntegrationTests(unittest.TestCase):
         self.offload = NS(lora_active=Mock(return_value=False))
         self.native = NS(maybe_linear=Mock(return_value="candidate"))
         self.backend = extract("shared/kernels/int8_backend.py",
-                               {"v100_candidate_allowed","maybe_v100_convrot","_v100_additive_lora_only"},
+                               {"v100_candidate_allowed","v100_selective_allowed","maybe_v100_convrot","_v100_additive_lora_only"},
                                {"torch": self.torch, "kernel_policy": self.policy, "_selection": "auto"})
-        self.backend_module = NS(v100_candidate_allowed=self.backend["v100_candidate_allowed"])
+        self.backend_module = NS(v100_candidate_allowed=self.backend["v100_candidate_allowed"],
+                                 v100_selective_allowed=self.backend["v100_selective_allowed"])
         mmgp = ModuleType("mmgp")
         mmgp.cuda_graphs, mmgp.offload = self.graphs, self.offload
         self.addCleanup(patch.stopall)
@@ -116,9 +117,16 @@ class IntegrationTests(unittest.TestCase):
         self.assertIsNone(rt.current_request())
         self.graphs.register_eager.assert_called_once_with(integ._candidate_eager)
 
-    def test_candidate_off_does_not_disable_graphs_for_unported_selective(self):
+    def test_selective_eager_even_when_candidate_off(self):
         config = replace(self.config,candidate_mode="off")
-        with rt.request_scope(MODEL,"cuda:1",config=config,owner=self.owner),rt.denoising_stage("stage2"):
+        with rt.request_scope(MODEL,"cuda:1",config=config,owner=self.owner):
+            with rt.denoising_stage("stage1"):
+                self.assertFalse(integ._candidate_eager())
+            with rt.denoising_stage("stage2"):
+                self.assertTrue(integ._candidate_eager())
+                self.policy.allow_approximate.return_value=False
+                self.assertFalse(integ._candidate_eager())
+        with rt.request_scope(MODEL,"cuda:1",config=replace(config,fp16_enabled=False),owner=self.owner),rt.denoising_stage("stage2"):
             self.assertFalse(integ._candidate_eager())
 
     def test_nested_unrelated_masks_owner(self):
@@ -160,6 +168,7 @@ class IntegrationTests(unittest.TestCase):
             binding=integ.bind_loaded_transformer(MODEL.model_type,rt.LTX_ARCH,"two_stage",transformer)
             self.assertEqual(binding.layers,1)
             self.assertIs(valid._wangp_v100_owner,binding.owner)
+            self.assertIs(transformer._wangp_v100_transformer_owner,binding.owner)
             self.assertFalse(hasattr(wrong,"_wangp_v100_owner"))
             self.assertIsNone(integ.bind_loaded_transformer(MODEL.model_type,rt.LTX_ARCH,"two_stage",NS(modules=lambda:[wrong])))
 

@@ -178,7 +178,11 @@ def _default_quanto_qbytes_linear_forward(ctx, input, other, bias=None):
             output = input.reshape(-1, in_features) @ wgt.t()
             output = output.reshape(output_shape)
             return _add_bias_in_place_or_fallback(output, bias)
-        output = torch.ops.quanto.qbytes_mm(input.reshape(-1, in_features), other._data, weight_scale)
+        if torch.compiler.is_compiling():
+            output = torch.ops.quanto.qbytes_mm(input.reshape(-1, in_features), other._data, weight_scale)
+        else:
+            from shared.kernels.ltx25_selective_fp16_gemm import qbytes_mm
+            output = qbytes_mm(input.reshape(-1, in_features), other._data, weight_scale)
         output = output.reshape(output_shape)
     return _add_bias_in_place_or_fallback(output, bias)
 
@@ -904,3 +908,4 @@ def _print_shape_profile() -> None:
 
 
 atexit.register(_print_shape_profile)
+

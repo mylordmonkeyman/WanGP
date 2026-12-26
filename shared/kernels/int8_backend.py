@@ -150,6 +150,13 @@ def v100_candidate_allowed(config):
             and (_selection == "auto" or config.candidate_explicit))
 
 
+def v100_selective_allowed(config):
+    """Selective FP16 applies only to native fallback operators; it never
+    supersedes an available upstream family, Disabled, or strict precision."""
+    return (config is not None and config.fp16_enabled
+            and _selection != "disabled" and kernel_policy.allow_approximate())
+
+
 def _v100_additive_lora_only(module, offload):
     """The pinned MMGP native-linear wrapper calls the old forward for
     the base, then adds ordinary LoRA deltas itself. Do not replace the
@@ -1601,7 +1608,11 @@ class _Int8RowProjection:
         elif prepared.device.type == "mps":
             out = prepared @ (data.to(prepared.dtype) * scale.to(prepared.dtype)).t()
         else:
-            out = torch.ops.quanto.qbytes_mm(prepared, data, scale.to(prepared.dtype))
+            if torch.compiler.is_compiling():
+                out = torch.ops.quanto.qbytes_mm(prepared, data, scale.to(prepared.dtype))
+            else:
+                from shared.kernels.ltx25_selective_fp16_gemm import qbytes_mm
+                out = qbytes_mm(prepared, data, scale.to(prepared.dtype))
         return triton._add_bias_in_place_or_fallback(out, None if module.bias is None else module.bias[start:stop])
 
 

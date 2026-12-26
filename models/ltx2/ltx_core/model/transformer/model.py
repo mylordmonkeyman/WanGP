@@ -670,7 +670,13 @@ class X0Model(torch.nn.Module):
         Returns:
             Denoised video and audio
         """
-        vx, ax = self.velocity_model(video, audio, perturbations)
+        owner = getattr(self.velocity_model, "_wangp_v100_transformer_owner", None)
+        if torch.compiler.is_compiling():
+            vx, ax = self.velocity_model(video, audio, perturbations)
+        else:
+            from shared.kernels.ltx25_selective_fp16_gemm import transformer_scope
+            with transformer_scope(owner):
+                vx, ax = self.velocity_model(video, audio, perturbations)
         if vx is None and ax is None:
             return None, None
         if isinstance(vx, list) or isinstance(ax, list):
@@ -711,3 +717,4 @@ class X0Model(torch.nn.Module):
         denoised_video = to_denoised(video.latent, vx, video_timesteps) if vx is not None else None
         denoised_audio = to_denoised(audio.latent, ax, audio_timesteps) if ax is not None else None
         return denoised_video, denoised_audio
+

@@ -48,7 +48,11 @@ def bind_loaded_transformer(model_type, architecture, pipeline, transformer):
             continue
         module._wangp_v100_owner = owner
         layers += 1
-    return Binding(model, owner, layers) if layers else None
+    if not layers:
+        return None
+    # The X0 wrapper supplies this actual transformer owner to the FP16 scope.
+    transformer._wangp_v100_transformer_owner = owner
+    return Binding(model, owner, layers)
 
 
 def _candidate_eager():
@@ -57,9 +61,10 @@ def _candidate_eager():
     if request is None or request.owner is None or not request.device.sm70:
         return False
     from shared.kernels import int8_backend
+    candidate = int8_backend.v100_candidate_allowed(request.config)
+    selective = int8_backend.v100_selective_allowed(request.config)
     return runtime.requires_eager(
-        approximate_allowed=int8_backend.v100_candidate_allowed(request.config),
-        selective=False,
+        approximate_allowed=candidate or selective, candidate=candidate, selective=selective,
     )
 
 
@@ -82,7 +87,8 @@ def generation_scope(binding, device):
         finally:
             if request.device.sm70 and request.model.ltx:
                 from shared.kernels import int8_backend
-                if int8_backend.v100_candidate_allowed(request.config):
+                if (int8_backend.v100_candidate_allowed(request.config)
+                        or int8_backend.v100_selective_allowed(request.config)):
                     # These count successful enqueue paths, NOT synchronized
                     # GPU completion or quality. No device reads/sync.
                     print("[LTX25_SM70] " + json.dumps({

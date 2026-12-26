@@ -1193,6 +1193,10 @@ class DistilledPipeline:
                 "audio": audio_state.latent.detach().cpu() if audio_state is not None else None,
             }
         if frozen_output_video is None:
+            vae_audit = None
+            if ltx2_22B_class and hdr_transform is None and os.environ.get("WAN2GP_LTX25_VAE_AUDIT_DIR"):
+                from .utils.vae_compare import capture
+                vae_audit = capture(video_state.latent)
             video_latent = [video_state.latent]
             video_state = None
             decoded_video = vae_decode_video_to_tensor(
@@ -1207,6 +1211,12 @@ class DistilledPipeline:
                 output_dtype=torch.float16 if hdr_transform is not None else None,
                 generator=generator,
             )
+            if vae_audit is not None and decoded_video is not None:
+                try:
+                    from .utils.vae_compare import run as run_vae_audit
+                    run_vae_audit(vae_audit, self._get_model("video_decoder"), tiling_config, interrupt_check)
+                except Exception as exc:
+                    print(f"[LTX25_VAE_AUDIT] diagnostic failed after decode: {exc}")
         else:
             decoded_video = frozen_output_video[:, :num_frames, :height, :width].permute(1, 2, 3, 0)
         decoded_audio = None

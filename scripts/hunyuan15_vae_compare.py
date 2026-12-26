@@ -47,15 +47,15 @@ def main():
     latent = torch.load(args.latent, map_location="cpu", weights_only=True)
     if not isinstance(latent, torch.Tensor) or tuple(latent.shape) != tuple(args.expected_shape):
         raise SystemExit(f"Unexpected latent shape: {getattr(latent, 'shape', None)}; expected {args.expected_shape}")
-    if latent.shape[0] != 1 or latent.shape[1] != 16 or not latent.is_floating_point():
-        raise SystemExit("Expected one Hunyuan 1.5 video with 16 floating latent channels")
+    config = json.loads(args.vae_config.read_text())
+    if latent.shape[0] != 1 or latent.shape[1] != config["latent_channels"] or not latent.is_floating_point():
+        raise SystemExit(f"Expected one video with {config['latent_channels']} floating latent channels")
     if not torch.isfinite(latent).all().item():
         raise SystemExit("Saved latent contains NaN/Inf")
     print(f"Latent: {args.latent.resolve()} shape={tuple(latent.shape)} dtype={latent.dtype}")
     print(f"Latent modified: {time.ctime(args.latent.stat().st_mtime)}")
     print(f"GPU: {torch.cuda.get_device_name(0)} free={free / 2**30:.1f} GiB")
 
-    config = json.loads(args.vae_config.read_text())
     with init_empty_weights():
         vae = AutoencoderKLConv3D(**config)
     offload.load_model_data(vae, str(args.vae_weights), writable_tensors=False, default_dtype=None)

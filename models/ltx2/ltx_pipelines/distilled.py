@@ -24,6 +24,7 @@ from ..ltx_core.text_encoders.gemma import encode_text, postprocess_text_embeddi
 from ..ltx_core.tools import VideoLatentTools
 from ..ltx_core.types import AudioLatentShape, LatentState, VideoPixelShape
 from shared.prompt_relay import encode_prompt_relay
+from shared.kernels.v100_runtime import scoped_denoising_stage
 from .utils import ModelLedger
 from .utils.args import default_2_stage_distilled_arg_parser
 from .utils.constants import (
@@ -798,6 +799,7 @@ class DistilledPipeline:
         if set_progress_status is not None:
             set_progress_status("VAE Encoding")
 
+        @scoped_denoising_stage("stage1")
         def denoising_loop_stage1(
             sigmas: torch.Tensor,
             video_state: LatentState,
@@ -1009,6 +1011,7 @@ class DistilledPipeline:
 
         stage_2_memory_video_conditionings, stage_2_memory_audio_conditionings, stage_2_cross_attention_mask_builder = self._joyai_echo_reference_conditionings(joyai_echo, "_stage2", dtype)
 
+        @scoped_denoising_stage("stage2")
         def denoising_loop_stage2(
             sigmas: torch.Tensor,
             video_state: LatentState,

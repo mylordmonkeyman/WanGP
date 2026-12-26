@@ -18,6 +18,7 @@ from shared.utils import files_locator as fl
 from shared.utils.phase_progress import generation_progress
 from shared.cuda_memory import mmgp_vram_allocator
 from shared.image_vae import tiling
+from shared.kernels import ltx25_integration
 from shared.utils.hdr import VIDEO_PROMPT_HDR_OUTPUT_FLAG, hdr_linear_to_vae_range, sdr_to_vae_range
 
 from .ltx_core.conditioning import AudioConditionByLatent, AudioConditionByLatentPrefix, AudioConditionByReferenceLatent
@@ -937,6 +938,11 @@ class LTX2:
             spatial_upsampler_path=spatial_upsampler_path,
         )
 
+        # Inspect the resolved transformer storage, not filename or UI precision.
+        self._v100_binding = ltx25_integration.bind_loaded_transformer(
+            model_type, base_model_type, pipeline_kind,
+            getattr(self.model, "velocity_model", self.model),
+        )
         if pipeline_kind == "distilled":
             self.pipeline = DistilledPipeline(
                 device=self.device,
@@ -1881,7 +1887,7 @@ class LTX2:
         def run_ltx2_pipeline(**pipeline_kwargs):
             pipeline_kwargs["custom_sigmas"] = custom_sigmas
             pipeline_context = self.pipeline.joyai_echo_context(joyai_context) if joyai_context is not None else nullcontext()
-            with pipeline_context:
+            with ltx25_integration.generation_scope(self._v100_binding, self.device), pipeline_context:
                 return self.pipeline(**pipeline_kwargs)
 
         if hdr_transform == "acescct":

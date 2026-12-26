@@ -200,7 +200,10 @@ def maybe_linear(x, weight, bias, group, *, approximate_allowed, replaying):
             raise exc from error
         if not decision.ready:
             return None
-        return _execute(bindings, config, x, q, scale, bias, group, m, n, k, stream)
+        result = _execute(bindings, config, x, q, scale, bias, group, m, n, k, stream)
+        if req.diagnostics is not None:
+            req.diagnostics.record("candidate_e:" + runtime.current_stage(), runtime.Decision(True, "enqueued"))
+        return result
 
 
 def _check(status, operation, m, n, k):

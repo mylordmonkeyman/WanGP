@@ -1,6 +1,6 @@
 # V100 unified rebase: integration ledger and feature contract
 
-**Status:** Step 03 — SM70 CUDA source, scoped bindings and workspace ported; CPU tests pass; CUDA build and GPU tests pending.  
+**Status:** Step 04 — scoped LTX-2.5 ConvRot/denoising integration implemented; CPU tests pass; CUDA build and GPU tests pending.  
 **Target branch:** `optimization/v100-upstream-v24`  
 **Target:** Tesla V100 PCIe 32 GB (SM70), CUDA 12.8, Ubuntu 24.04, 128 GB host RAM.  
 **Recorded:** December 25, 2026 (US Central).
@@ -59,8 +59,8 @@ Start at upstream and transplant the minimum semantic changes, in focused commit
 | Feature and source | Proposed integration | Status | Acceptance / deviation |
 | --- | --- | --- | --- |
 | Candidate E SM70: `benchmarks/ltx25_convrot/ltx25_cublas_e.cu`, `shared/kernels/ltx25_cublas_sm70.py` (LTX anchor) | Preserve native source, build/cache and ctypes bindings; use exact SM70 capability. | Ported (03), G1 pending | CUDA 12.8 SM70 build and real dispatch; no permanent expanded FP16 weights. |
-| Vector8 cast, FP32 radix-4 Hadamard, fused scale/range/output; `shared/kernels/ltx25_workspace_sm70.py` | Original production math, bounded scratch and stream ownership. | Pending (03) | Finite/exceptional-row tests, exact parity for exact-only refactors, no stale scratch. |
-| ConvRot native adapter: `shared/qtypes/int8_convrot.py`, `shared/kernels/int8_backend.py`, `models/ltx2/ltx2_handler.py` | Narrow eligible dense hook to current upstream; retain column/row-offset, fused/routed, LoRA and graph-aware APIs. | Pending (04) | Nonzero Candidate E dispatch on LTX and valid fallback on incompatible paths; no double quantization or LoRA. |
+| Vector8 cast, FP32 radix-4 Hadamard, fused scale/range/output; `shared/kernels/ltx25_workspace_sm70.py` | Original production math, bounded scratch and stream ownership. | Ported (03), G1 pending | Finite/exceptional-row tests, exact parity for exact-only refactors, no stale scratch. |
+| ConvRot native adapter: `shared/qtypes/int8_convrot.py`, `shared/kernels/int8_backend.py`, `models/ltx2/ltx2_handler.py` | Narrow eligible dense hook to current upstream; retain column/row-offset, fused/routed, LoRA and graph-aware APIs. | Integrated (04), G1/G2 pending | Nonzero Candidate E dispatch on LTX and valid fallback on incompatible paths; no double quantization or LoRA. |
 | Shape 4096×2048 (both stages) | Retain independent stage opt-outs. | Pending (04) | Prior 15/15 strict per-GEMM failures. Start qualification with both opt-outs on; enable only with documented quality review. |
 | `shared/kernels/ltx25_selective_fp16_gemm.py`, `models/ltx2/ltx_pipelines/{distilled,ti2vid_two_stages}.py` | Scoped Stage 2 Quanto FP16 hook with serialization, restoration and upstream call sites. | Pending (05) | Stage 1 off, Stage 2 nonzero when eligible, exception cleanup, no leaked process-wide hook. |
 | Hunyuan native FP16: `models/hyvideo/{hunyuan.py,checkpoint_formats.py,modules/models.py,diffusion/pipelines/pipeline_hunyuan_video.py}` | Model-scoped FP16 loader, Comfy QKV view adapter, intentional FP32 locks; retain upstream cache, output and mask semantics. | Pending (06) | Actual FP16 transformer weights and activations; preserve legacy BF16, VAE precision and other models. |
@@ -148,7 +148,18 @@ The following lists are derived from the pinned tree comparison, not an authoriz
 - Validation: Python compilation and 37 CPU-only tests (23 policy + 14 native/workspace mocked checks), including bound signatures, missing library caching, implicit/explicit fallback, alignment, capture and lease handling. No Torch or nvcc installed in this execution environment; no CUDA compilation, real numerical result or timing is claimed. New manual synthetic test `python -m benchmarks.v100_runtime.smoke_native --device cuda:0` is intentionally not run automatically; use the actual explicit V100 index when idle. It checks row flags, exceptional/ordinary output and independent output ownership for FP16/BF16; its synthetic 1% relative-L2 threshold is not a checkpoint or video quality gate.
 - Step 04 must wire the upstream dense ConvRot and LTX graph/phase scopes carefully; upstream dispatcher, model handlers and pipeline code remain unmodified here.
 
-## Runtime feature contract (target; policy and native backend implemented)
+## Step 04: stock LTX-2.5 dense ConvRot integration
+
+- `models/ltx2/ltx2.py` binds the normal generation pipeline using the exact model ID, base architecture and pipeline kind from the upstream handler, and the actual loaded transformer modules. `shared/kernels/ltx25_integration.py` tags only eligible `QLinearInt8ConvRot` layers with recognized packed INT8/FP32-scale storage and supported group/shape. A BF16 checkpoint, arbitrary renamed model, specialized LTX variant, text encoder or VAE is not tagged merely because its name contains ConvRot. Distinct model instances have distinct identity tokens; runtime context holds only that token, not the module or a tensor. Mixed checkpoint modules not meeting eligibility remain upstream. No loader flags, checkpoint files or model definitions changed.
+- `shared/qtypes/int8_convrot.py` calls the narrow `int8_backend.maybe_v100_convrot` adapter only after upstream CPU, prepared/fused and fake-tensor exits and before ordinary dense dispatch. The normal rotation and F.linear, WGPKernels, Kitchen and Triton routes remain in original order when the candidate declines. Row/column/routed/grouped APIs are not replaced. The upstream native-linear LoRA wrapper calls its original forward for the base and applies ordinary additive LoRA deltas itself; the adapter does not add them. Exotic adapter formats, CUDA autocast, graph recording/warmup and compilation conservatively fall through. LoRA math and real dispatch with adapters still need G1/G2 verification.
+- Backend selection tracks the upstream user choice: Auto can use Candidate E on eligible SM70 requests; explicit `fp32rot` may opt in with other non-disabled families; Disabled and Preserve Precision (strict) always win, even over explicit Candidate E. No global precision, backend, dtype or environment override.
+- The four stock Dev/Distilled denoising loop functions use request-local stage decorators with preserved signatures. Scope begins before the first transformer or graph lookup, resets on exceptions and returns, and does not extend across text encoding, upsampling or VAE decoding. Direct standalone pipeline calls with no verified owner, HDR conversion, upscaler/refiner and other models remain upstream.
+- MMGP's existing `register_eager` hook is registered idempotently for verified SM70 generation. It checks candidate policy before capture or cache/replay lookup, with an independent warmup/capture rejection at the adapter. The predicate is stage-scoped; Candidate E off/strict/non-SM70 restores the original graph path. Eager is conservative even when the shape or native library later falls back; avoiding that performance trade-off is deferred to step 08. The future selective path does not disable graphs yet. No MMGP source changes.
+- Request summary `[LTX25_SM70]` reports tagged-layer count, policy decisions and successfully enqueued native calls by stage; enqueued is not synchronized GPU completion. No GPU scalar reads or benchmarking at exit.
+- Validation: 48 CPU tests (23 policy, 14 native/workspace mocked, 11 new integration tests using extracted backend/qtype functions and mock loader/graph/LoRA objects), plus Python syntax checks. Tested the actual QLinear branch order, stage signature restoration, nested model ownership, packed storage tagging, backend/precision opt-outs, graph warmup/capture and additive-vs-exotic adapter handling. No real checkpoint, Torch, CUDA compiler or GPU is available; no actual runtime/performance claim. Integration has not been deployed. 
+- Step 05 is Stage 2 selective FP16 with a scoped Quanto hook or serialized/restored adapter and corresponding eager policy; Stage 1 stays off by default.
+
+## Runtime feature contract (target; scoped Candidate E integrated)
 
 - Scope model-specific optimization to LTX-2.5 Distilled/Dev INT8 ConvRot and tagged Hunyuan Video 1.5 native-FP16 T2V/I2V. Upstream behavior is authoritative elsewhere; no global dtype or hardware override.
 - Candidate E: exact SM70 and supported packed weights, FP32 scales, rotation group, shape, layout and current device; FP32 range correction and exceptional-row fallback. Implicit native build failure falls back/logs once; explicit requested mode fails clearly. No capture, graph replay, unsupported prepared operands or unsafe stream reuse. Keep original checkpoint INT8; no persistent FP16 duplicate.
@@ -165,7 +176,7 @@ The following lists are derived from the pinned tree comparison, not an authoriz
 | 01 | Pin upstream and document V100 feature contract | This commit |
 | 02 | Scoped capability, request/stage runtime dispatch and static tests | Implemented and CPU-tested; forward integration pending |
 | 03 | Native SM70 Candidate E, build/cache and workspace | Ported; CPU tests pass; GPU build/qualification pending |
-| 04 | Upstream ConvRot and model routing | Pending |
+| 04 | Upstream ConvRot and model routing | Integrated; CPU tests pass; real dispatch pending |
 | 05 | Selective FP16 Stage 2 in LTX Dev/Distilled | Pending |
 | 06 | Native FP16 Hunyuan transformer/checkpoints | Pending |
 | 07 | LightX2V and model-scoped profile | Pending |

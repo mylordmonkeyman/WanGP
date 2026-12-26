@@ -501,6 +501,12 @@ class QLinearInt8ConvRot(QModuleMixin, torch.nn.Linear):
             return input.new_empty((*input.shape[:-1], qweight.shape[0]))
         original_input = input
         if self.weight_qtype == _QINT8_CONVROT_QTYPE:
+            # Only the verified, request-owned dense route may try Candidate E.
+            # CPU, prepared/fused and fake-tensor paths have already returned.
+            if getattr(self, "_wangp_v100_owner", None) is not None:
+                candidate = int8_backend.maybe_v100_convrot(self, input, qweight)
+                if candidate is not None:
+                    return candidate
             if int8_backend.wgp_enabled() and self._convrot_group_size in (16, 64, 256) and int8_backend._wgp_supports(input, qweight):
                 return int8_backend.wgp_linear(input, qweight, self.bias, group=self._convrot_group_size)
             if (int8_backend.kitchen_enabled() and self._convrot_group_size == 256 and qweight._data.shape[0] % 4 == 0  # the kitchen GEMM rejects other widths

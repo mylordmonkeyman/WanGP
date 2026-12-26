@@ -30,6 +30,7 @@ CHOICES = [("Disabled: PyTorch (slowest, most precise)", "disabled"), ("Auto (be
            ("Triton (fast, less precise)", "triton"), ("Comfy Kitchen Kernels (fastest, least precise)", "kitchen")]
 _LABELS = {"wgpkernels": "WGPKernels", "kitchen": "Comfy Kitchen", "triton": "Triton"}
 _backend = "pytorch"
+_selection = "disabled"  # until upstream configure() establishes the user setting
 revision = 0
 _wgp = None  # wgpkernels.int8 while it is the backend
 _kitchen = None
@@ -139,6 +140,65 @@ def resolve_backend(selection, precision):
             if module is not None:
                 return backend, module
     return "pytorch", None
+
+
+def v100_candidate_allowed(config):
+    """Auto may select the scoped SM70 path; explicit fp32rot can opt in
+    with another selected family, but never override Disabled or strict."""
+    return (config is not None and config.candidate_mode != "off"
+            and _selection != "disabled" and kernel_policy.allow_approximate()
+            and (_selection == "auto" or config.candidate_explicit))
+
+
+def _v100_additive_lora_only(module, offload):
+    """The pinned MMGP native-linear wrapper calls the old forward for
+    the base, then adds ordinary LoRA deltas itself. Do not replace the
+    wrapper, reconstruct deltas, or enter unqualified exotic adapter paths.
+    """
+    if not offload.lora_active(module):
+        return True
+    if not getattr(module, "_mm_requires_native_linear_forward", False):
+        return False
+    model = getattr(module, "_mm_lora_model", None)
+    data = getattr(module, "_mm_lora_data", {})
+    active = getattr(model, "_loras_active_adapters", None)
+    if not active:
+        return False
+    saw_entry = False
+    for adapter in active:
+        entry = data.get(adapter + "_GPU", data.get(adapter))
+        if entry is None:
+            continue  # this adapter does not target this module
+        saw_entry = True
+        if (len(entry) < 6 or entry[3] is not None or not isinstance(entry[5], dict)
+                or entry[5].get("type", "lora") != "lora"):
+            return False
+    return saw_entry
+
+
+def maybe_v100_convrot(module, input, weight):
+    """Dense, unprepared ConvRot only, after MMGP's normal module pre-hooks.
+    A None result leaves all upstream kernel choices in their original order.
+    """
+    owner = getattr(module, "_wangp_v100_owner", None)
+    if owner is None or torch.compiler.is_compiling():
+        return None
+    from shared.kernels import v100_runtime
+    request = v100_runtime.current_request()
+    if (request is None or request.owner is not owner or not request.device.sm70
+            or v100_runtime.current_stage() not in v100_runtime.STAGES
+            or not v100_candidate_allowed(request.config)):
+        return None
+    from mmgp import cuda_graphs, offload
+    # Includes the eager warmup of a graph, not only CUDA stream capture.
+    # The registered stage eager predicate prevents cache lookup and replay.
+    if (cuda_graphs.recording() or cuda_graphs.capturing()
+            or not _v100_additive_lora_only(module, offload) or torch.is_autocast_enabled("cuda")):
+        return None
+    from shared.kernels import ltx25_cublas_sm70
+    return ltx25_cublas_sm70.maybe_linear(
+        input, weight, module.bias, module._convrot_group_size,
+        approximate_allowed=kernel_policy.allow_approximate(), replaying=False)
 
 
 def kitchen_enabled():
@@ -1636,7 +1696,7 @@ _KITCHEN_ROW_PROJECTION = _KitchenRowProjection()
 
 
 def configure(selection, verbose_level=0, *, resolved=None):
-    global _backend, _kitchen, _kitchen_hip, _original_forward, _direct_cutlass, _sm120_cutlass, _kitchen_triton, _rotated_triton, revision
+    global _backend, _selection, _kitchen, _kitchen_hip, _original_forward, _direct_cutlass, _sm120_cutlass, _kitchen_triton, _rotated_triton, revision
     global _blockwise_triton, _kitchen_dlpack_export, _wgp, _column_triton
     backend, module = resolve_backend(selection, kernel_policy.precision) if resolved is None else resolved
     kernel_policy.configure_families(selection)
@@ -1697,6 +1757,7 @@ def configure(selection, verbose_level=0, *, resolved=None):
         _original_forward = qbytes.WeightQBytesLinearFunction.forward
         qbytes.WeightQBytesLinearFunction.forward = staticmethod(_quanto_forward)
     _backend = backend
+    _selection = selection
     from mmgp import cuda_graphs, offload
     from shared.qtypes import quanto_rows
     offload.register_row_projection(_INT8_ROW_PROJECTION)

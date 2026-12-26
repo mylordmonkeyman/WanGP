@@ -12,7 +12,7 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, wraps
 import os
 from threading import Lock
 from typing import Mapping
@@ -255,6 +255,7 @@ class Request:
     device: Device
     config: RuntimeConfig | None
     diagnostics: Diagnostics | None = None
+    owner: object | None = None  # identity token, never a model/module reference
 
 
 _request: ContextVar[Request | None] = ContextVar("wangp_v100_request", default=None)
@@ -262,7 +263,7 @@ _stage: ContextVar[str | None] = ContextVar("wangp_v100_stage", default=None)
 
 
 @contextmanager
-def request_scope(model: Model, device, *, config=None, diagnostics=None, torch_api=None):
+def request_scope(model: Model, device, *, config=None, diagnostics=None, torch_api=None, owner=None):
     """Bind model/device/config; nested requests always start outside denoising.
 
     Unrelated, Hunyuan-only or unsupported requests do not parse LTX settings.
@@ -272,7 +273,7 @@ def request_scope(model: Model, device, *, config=None, diagnostics=None, torch_
     info = inspect_device(device, torch_api=torch_api) if model.ltx or model.hunyuan else Device("unrelated")
     if info.sm70 and model.ltx and config is None:
         config = process_config()
-    request = Request(model, info, config, diagnostics)
+    request = Request(model, info, config, diagnostics, owner)
     rt = _request.set(request)
     st = _stage.set(None)
     try:
@@ -293,6 +294,27 @@ def denoising_stage(stage: str):
         yield
     finally:
         _stage.reset(token)
+
+
+def scoped_denoising_stage(stage: str):
+    """Wrap a stock denoising loop, before its first transformer/graph call.
+
+    Preserve its signature (the upstream helper inspects it), and leave direct
+    standalone pipeline calls without a verified request unchanged.
+    """
+    if stage not in STAGES:
+        raise ValueError(f"Unknown LTX denoising stage: {stage!r}")
+
+    def decorate(fn):
+        @wraps(fn)
+        def run(*args, **kwargs):
+            request = current_request()
+            if request is None or request.owner is None or not request.model.ltx or not request.device.sm70:
+                return fn(*args, **kwargs)
+            with denoising_stage(stage):
+                return fn(*args, **kwargs)
+        return run
+    return decorate
 
 
 def current_request():
@@ -418,11 +440,11 @@ def selective_fp16_decision(state: Execution, *, op: str, m: int, n: int, k: int
     return _record("selective_fp16", decision)
 
 
-def requires_eager(*, approximate_allowed: bool) -> bool:
+def requires_eager(*, approximate_allowed: bool, candidate=True, selective=True) -> bool:
     """Future per-model graph policy hook, to be bound before capture/lookup.
 
     Conservative for eligible LTX stages because shapes aren't known yet.
-    Not registered with MMGP in this commit.
+    Callers select only the implemented routes when registering an eager check.
     """
     request = _request.get()
     stage = _stage.get()
@@ -430,5 +452,5 @@ def requires_eager(*, approximate_allowed: bool) -> bool:
             or not request.device.sm70 or request.config is None or stage not in STAGES):
         return False
     config = request.config
-    return (config.candidate_mode != "off" or
-            (config.fp16_enabled and any(x.startswith(stage + ":") for x in config.fp16_groups)))
+    return ((candidate and config.candidate_mode != "off") or
+            (selective and config.fp16_enabled and any(x.startswith(stage + ":") for x in config.fp16_groups)))

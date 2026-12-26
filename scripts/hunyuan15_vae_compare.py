@@ -1,6 +1,6 @@
 """Compare Hunyuan 1.5 VAE decoder paths on a saved, *unscaled* WanGP latent.
 
-Only the first latent frame is decoded, with identical FP16 VAE weights and
+Only the first latent frame is decoded, with identical FP16 or FP32 VAE weights and
 input for both paths. No transformer/text encoder or model downloads.
 Run from the WanGP checkout with python -m scripts.hunyuan15_vae_compare.
 """
@@ -17,6 +17,8 @@ def parse_args():
     p.add_argument("--vae-config", type=Path, required=True)
     p.add_argument("--vae-weights", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, required=True)
+    p.add_argument("--vae-dtype", choices=("fp16", "fp32"), default="fp16",
+                   help="VAE weight and activation precision (default: WanGP FP16)")
     p.add_argument("--expected-shape", type=int, nargs=5, required=True,
                    metavar=("B", "C", "T", "H", "W"))
     return p.parse_args()
@@ -40,7 +42,7 @@ def main():
         raise SystemExit("Expose only the idle V100 via CUDA_VISIBLE_DEVICES")
     free, total = torch.cuda.mem_get_info(0)
     if free < 24 * 2**30:
-        raise SystemExit(f"Need at least 24 GiB free for the untiled FP16 diagnostic; free={free / 2**30:.1f} GiB")
+        raise SystemExit(f"Need at least 24 GiB free for the untiled diagnostic; free={free / 2**30:.1f} GiB")
 
     # WanGP saves latent.pt before applying the VAE scale/shift. Accept only a
     # tensor of the expected shape; never unpickle arbitrary Python objects.
@@ -59,19 +61,20 @@ def main():
     with init_empty_weights():
         vae = AutoencoderKLConv3D(**config)
     offload.load_model_data(vae, str(args.vae_weights), writable_tensors=False, default_dtype=None)
-    vae = vae.eval().requires_grad_(False).to(device="cuda:0", dtype=torch.float16)
-    vae._model_dtype = torch.float16
+    dtype = torch.float32 if args.vae_dtype == "fp32" else torch.float16
+    vae = vae.eval().requires_grad_(False).to(device="cuda:0", dtype=dtype)
+    vae._model_dtype = dtype
     if not vae.config.scaling_factor:
         raise SystemExit("Missing VAE scaling factor")
-    # Match the generation pipeline's scale/shift arithmetic before the FP16
+    # Match the generation pipeline's scale/shift arithmetic before the
     # VAE input conversion; make each branch receive the exact same tensor.
     z = latent[:, :, :1] / vae.config.scaling_factor
     if vae.config.shift_factor:
         z = z + vae.config.shift_factor
-    z = z.to(device="cuda:0", dtype=torch.float16).contiguous()
+    z = z.to(device="cuda:0", dtype=dtype).contiguous()
     del latent
     tile = max(z.shape[-2:])
-    print(f"VAE input: {tuple(z.shape)}; streamed tile={tile} latent pixels (whole frame)")
+    print(f"VAE input: {tuple(z.shape)} dtype={z.dtype}; streamed tile={tile} latent pixels (whole frame)")
 
     def decode(name, fn):
         torch.cuda.reset_peak_memory_stats(0)
@@ -106,7 +109,7 @@ def main():
         "latent": str(args.latent.resolve()),
         "shape": list(args.expected_shape),
         "latent_index": 0,
-        "vae_dtype": "fp16",
+        "vae_dtype": args.vae_dtype,
         "stream_tile": int(tile),
         "mean_absolute_pixel_difference": float(byte_diff.mean()),
         "max_absolute_pixel_difference": float(byte_diff.max()),

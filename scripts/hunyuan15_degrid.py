@@ -64,6 +64,33 @@ class Degrid:
                        0, 255).astype(np.uint8)
 
 
+class PhaseDegrid:
+    """Estimate the complete local 8x8 phase template (all harmonics).
+
+    This deliberately stronger diagnostic has no per-frequency gate. It
+    may suppress real phase-coherent detail, so keep it opt-in.
+    """
+    def __init__(self, height, width, max_delta=16.0):
+        self.height = height
+        self.width = width
+        self.max_delta = max_delta
+
+    def estimate(self, luma):
+        a = luma.astype(np.float32)
+        hp = a - gaussian_filter(a, 3.0, mode="reflect")
+        h, w = self.height, self.width
+        hp = np.pad(hp, ((0, (-h) % 8), (0, (-w) % 8)), mode="reflect")
+        ph, pw = hp.shape
+        phases = hp.reshape(ph//8, 8, pw//8, 8)
+        # Smooth spatially over neighboring 8x8 cells but never across
+        # phase indices. Subtract the local phase-independent component.
+        phase = gaussian_filter(phases, sigma=(1.5, 0, 1.5, 0), mode="reflect")
+        phase -= phase.mean((1, 3), keepdims=True)
+        return np.clip(phase.reshape(ph, pw)[:h, :w], -self.max_delta, self.max_delta)
+
+    apply = staticmethod(Degrid.apply)
+
+
 def self_test():
     rng = np.random.default_rng(42)
     h, w = 128, 192
@@ -90,6 +117,14 @@ def self_test():
     assert clean_delta < 0.5, "Unexpected clean-control changes"
     assert np.array_equal(d.apply(contaminated, d.estimate(contaminated), 0),
                           contaminated)
+    phase = PhaseDegrid(h, w)
+    restored_phase = phase.apply(contaminated, phase.estimate(contaminated), 1)
+    phase_after = rmse(restored_phase, reference)
+    phase_clean = rmse(phase.apply(reference, phase.estimate(reference), 1), reference)
+    print(json.dumps({"phase_rmse_after": phase_after,
+                      "phase_clean_control_rmse": phase_clean}, indent=2))
+    assert phase_after < before * 0.4
+    assert phase_clean < 0.6
     print("Self-test PASS (synthetic signal only)")
 
 
@@ -117,7 +152,7 @@ def run(args):
     rate = v["r_frame_rate"]
     pix_fmt = v["pix_fmt"]
     out.mkdir(parents=True, exist_ok=False)
-    d = Degrid(h, w, args.max_delta)
+    d = (PhaseDegrid if args.method == "phase" else Degrid)(h, w, args.max_delta)
     frame_size = w*h*3//2
     print(f"Input: {src} | {w}x{h} @ {rate} | {pix_fmt}", flush=True)
     dec = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error",
@@ -195,6 +230,7 @@ def main():
     p.add_argument("--input", type=Path)
     p.add_argument("--output-dir", type=Path)
     p.add_argument("--strengths", type=float, nargs="+", default=[0.5, 1.0])
+    p.add_argument("--method", choices=("notch", "phase"), default="notch")
     p.add_argument("--max-delta", type=float, default=16)
     p.add_argument("--crf", type=int, default=12)
     args = p.parse_args()

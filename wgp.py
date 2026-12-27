@@ -9702,6 +9702,20 @@ def generate_media(
                 if film_grain_intensity> 0:
                     from postprocessing.film_grain import add_film_grain
                     sample = add_film_grain(sample, film_grain_intensity, film_grain_saturation) 
+                msr_sink = gen.get("_ltx25_msr_frame_sink")
+                if msr_sink is not None:
+                    # CLI-only bounded MSR window: the chain owns recovery, fusion and audio.
+                    # Still run the normal task cleanup below; never write intermediate media.
+                    if (model_type != "ltx2_25_22B_distilled" or audio_only or is_image
+                            or mesh_outputs or world_only or sample_is_hdr or video_file is not None
+                            or continued_video is not None or sliding_window or total_windows != 1
+                            or window_no != 1 or total_generation != 1 or repeat_no != 1
+                            or spatial_upsampling or temporal_upsampling or postprocess_audio
+                            or film_grain_intensity > 0 or side_files or sample.dtype != torch.uint8):
+                        raise RuntimeError("Unsupported MSR direct window output")
+                    msr_sink(output_filename, sample.detach().cpu().permute(1, 2, 3, 0).numpy(), output_fps)
+                    sample = None
+                    break
                 if audio_only:
                     output_video_frames = None
                     output_frame_count = None

@@ -50,6 +50,42 @@ def window_holds(n):
     return holds
 
 
+def adaptive_holds(scores, budget=73, block=4):
+    """Double the most motion-heavy local blocks; legal LTX grid, no held tail motion.
+
+    The final sample is not intentionally doubled. Any mandatory 8n+1
+    grid padding is added at the tail and discarded on recovery.
+    """
+    scores = np.asarray(scores, dtype=np.float32)
+    n = len(scores)
+    if (scores.ndim != 1 or not np.isfinite(scores).all()
+            or (scores < 0).any() or not 2 <= n <= 49
+            or budget not in (65, 73, 81) or block != 4):
+        raise ValueError("Invalid adaptive dilation scores or frame budget")
+    # If the source is shorter, never add more than uniform dilation.
+    uniform = window_holds(n)
+    if sum(uniform) <= budget:
+        return uniform
+    holds = [1] * n
+    blocks = [(lo, min(lo+block, n-1)) for lo in range(0, n-1, block)]
+    ranked = sorted(blocks, key=lambda ab: (-float(scores[ab[0]:ab[1]].mean()), ab[0]))
+    remaining = min(budget-n, n-1)
+    for lo, hi in ranked:
+        if remaining <= 0:
+            break
+        if float(scores[lo:hi].mean()) < 0.5:
+            continue  # no need to dilate an essentially static block
+        take = min(hi-lo, remaining)
+        if take < hi-lo:
+            lo = max(range(lo, hi-take+1), key=lambda i: float(scores[i:i+take].mean()))
+        holds[lo:lo+take] = [2]*take
+        remaining -= take
+    holds[-1] += (1-sum(holds)) % 8
+    if sum(holds) > budget:
+        raise ValueError("Adaptive frame budget exceeded")
+    return holds
+
+
 def fuse_windows(n, windows, clips):
     """Blend only adjacent generated windows, no original frame ghosting."""
     if len(windows) != len(clips) or not windows or windows[0][0] != 0 or windows[-1][1] != n:
@@ -93,12 +129,15 @@ def prepare_window(path, frames, info, lo, hi):
     return e_info
 
 
-def prepare_window_raw(path, frames, info, lo, hi):
+def prepare_window_raw(path, frames, info, lo, hi, holds=None, scores=None):
     """Convert the original YUV once and store only distinct RGB source frames."""
     path.mkdir()
     local = frames[lo:hi]
     n = hi-lo
-    holds = window_holds(n)
+    holds = window_holds(n) if holds is None else holds
+    if (len(holds) != n or any(type(h) is not int or not 1 <= h <= 9 for h in holds)
+            or not 9 <= sum(holds) <= 97 or (sum(holds)-1) % 8):
+        raise ValueError("Invalid raw hold map")
     raw = full.run_command(["ffmpeg", "-v", "error", "-f", "rawvideo",
                             "-pixel_format", "yuv420p", "-video_size",
                             f"{info['width']}x{info['height']}", "-framerate", info["fps"],
@@ -112,7 +151,8 @@ def prepare_window_raw(path, frames, info, lo, hi):
     source_info = dict(info, frames=n, audio_streams=0)
     full.write_json(path / "manifest.json", dict(
         source_info=source_info, holds=holds, expanded_frames=sum(holds),
-        mode="msr_full_raw", seed=20261226, source_bounds=[lo, hi]))
+        mode="msr_full_raw", seed=20261226, source_bounds=[lo, hi],
+        motion_scores=None if scores is None else scores.tolist()))
     return dict(source_info, frames=sum(holds))
 
 
@@ -234,7 +274,12 @@ def main():
     p.add_argument("--serial-job", type=Path, help="Completed serial full-video MSR comparison")
     p.add_argument("--raw", action="store_true", help="Use exact RGB array input and in-memory recovery (requires --batch)")
     p.add_argument("--batch-baseline", type=Path, help="Previous MP4-based batch run for an exact comparison")
+    p.add_argument("--adaptive", action="store_true", help="Motion-ranked 4-frame blocks, with a bounded raw frame budget")
+    p.add_argument("--adaptive-frames", type=int, choices=(65, 73, 81), default=73)
+    p.add_argument("--raw-baseline", type=Path, help="Completed uniform raw MSR comparison")
     a = p.parse_args()
+    if (a.adaptive and not a.raw) or (a.raw_baseline is not None and not a.adaptive):
+        p.error("--adaptive requires --raw; --raw-baseline is for the adaptive comparison")
     if (a.raw and not a.batch) or (a.batch_baseline is not None and not a.raw):
         p.error("--raw requires --batch; --batch-baseline is for the raw comparison")
     if not a.execute or not a.gpu_uuid.startswith("GPU-"):
@@ -294,7 +339,17 @@ def main():
                 or old["windows"] != [list(w) for w in windows]
                 or full.probe(batch_baseline / "msr-batch.mp4") != info):
             p.error("Previous MP4 batch baseline geometry or source mismatch")
-    prefix = "msr-raw-" if a.raw else "msr-batch-" if a.batch else "msr-full-"
+    raw_baseline = None
+    if a.raw_baseline is not None:
+        raw_baseline = a.raw_baseline.resolve(strict=True)
+        old = json.loads((raw_baseline / "benchmark.json").read_text())
+        if (not old.get("raw") or old.get("adaptive")
+                or old["source_sha256"] != meta["sha256"]
+                or old["windows"] != [list(w) for w in windows]
+                or old["expanded_frames"] != [sum(window_holds(hi-lo)) for lo, hi in windows]
+                or full.probe(raw_baseline / "msr-raw.mp4") != info):
+            p.error("Previous uniform raw baseline does not match source or window plan")
+    prefix = "msr-adaptive-" if a.adaptive else "msr-raw-" if a.raw else "msr-batch-" if a.batch else "msr-full-"
     job = root / "head2head/market" / time.strftime(prefix + "%Y%m%d-%H%M%S")
     job.mkdir()
     config = job / "config"
@@ -303,12 +358,21 @@ def main():
     durations, clips = [], []
     paths, options = [], []
     batch_metrics = {}
+    expanded_counts = []
     t0 = time.monotonic()
+    motion = full.motion_scores(frames, info["width"], info["height"]) if a.adaptive else None
     print(f"MSR full job: {job}; source windows: {windows}", flush=True)
     for i, (lo, hi) in enumerate(windows, 1):
         path = job / f"window-{i:02d}"
         t = time.monotonic()
-        e_info = (prepare_window_raw if a.raw else prepare_window)(path, frames, info, lo, hi)
+        if a.adaptive:
+            scores = motion[lo:hi]
+            holds = adaptive_holds(scores, a.adaptive_frames)
+            e_info = prepare_window_raw(path, frames, info, lo, hi, holds=holds, scores=scores)
+            print(f"Adaptive holds: {sum(h == 2 for h in holds[:-1])} motion-dilated source frames", flush=True)
+        else:
+            e_info = (prepare_window_raw if a.raw else prepare_window)(path, frames, info, lo, hi)
+        expanded_counts.append(e_info["frames"])
         opts = dict(settings, image_start=str(path / "anchor.png"),
                     video_length=e_info["frames"], output_filename="")
         print(f"Window {i}/{len(windows)} [{lo},{hi}): {e_info['frames']} render frames", flush=True)
@@ -323,7 +387,7 @@ def main():
         clips, batch_metrics = run_batch(job, paths, options, config, a.gpu_uuid, raw=a.raw)
         batch_metrics["preparation_wall_seconds"] = sum(durations)
     fused = fuse_windows(info["frames"], windows, clips)
-    result = job / ("msr-raw.mp4" if a.raw else "msr-batch.mp4" if a.batch else "msr-full.mp4")
+    result = job / ("msr-adaptive.mp4" if a.adaptive else "msr-raw.mp4" if a.raw else "msr-batch.mp4" if a.batch else "msr-full.mp4")
     full.encode(result, fused, range(info["frames"]), info, source)
     if full.probe(result, limit=121) != info:
         raise RuntimeError("Full clip frame/audio validation failed")
@@ -331,9 +395,10 @@ def main():
     shutil.copy2(baseline_video, job / "msr-targeted.mp4")
     shutil.copy2(base / "generation.log", job / "targeted.log")
     full.write_json(job / "benchmark.json", dict(windows=windows,
-        expanded_frames=[sum(window_holds(hi-lo)) for lo, hi in windows],
+        expanded_frames=expanded_counts,
         window_wall_seconds=durations if not a.batch else None, total_wall_seconds=time.monotonic()-t0,
-        source_info=info, source_sha256=meta["sha256"], batch=a.batch, raw=a.raw, **batch_metrics))
+        source_info=info, source_sha256=meta["sha256"], batch=a.batch, raw=a.raw,
+        adaptive=a.adaptive, adaptive_frame_budget=a.adaptive_frames if a.adaptive else None, **batch_metrics))
     names = ["original.mp4", "msr-targeted.mp4", result.name, "benchmark.json", "targeted.log"]
     if a.batch:
         names += ["batch.log", "queue.json", "anchor-manifest.json"]
@@ -345,7 +410,11 @@ def main():
         shutil.copy2(batch_baseline / "msr-batch.mp4", job / "msr-batch-baseline.mp4")
         shutil.copy2(batch_baseline / "benchmark.json", job / "batch-baseline-benchmark.json")
         names += ["msr-batch-baseline.mp4", "batch-baseline-benchmark.json"]
-    archive_path = job / ("msr-raw-comparison.zip" if a.raw else "msr-batch-comparison.zip" if a.batch else "msr-full-comparison.zip")
+    if raw_baseline is not None:
+        shutil.copy2(raw_baseline / "msr-raw.mp4", job / "msr-uniform.mp4")
+        shutil.copy2(raw_baseline / "benchmark.json", job / "uniform-benchmark.json")
+        names += ["msr-uniform.mp4", "uniform-benchmark.json"]
+    archive_path = job / ("msr-adaptive-comparison.zip" if a.adaptive else "msr-raw-comparison.zip" if a.raw else "msr-batch-comparison.zip" if a.batch else "msr-full-comparison.zip")
     with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_STORED) as archive:
         for name in names:
             archive.write(job / name, name)

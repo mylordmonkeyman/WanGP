@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from shared.utils.ltx25_msr_faces import decide_route
+from shared.utils.ltx25_msr_faces import decide_route, scan_source_faces
 from scripts import ltx25_msr_chain as chain
 
 
@@ -53,6 +53,21 @@ class TestFaceRoute(unittest.TestCase):
     def test_second_prominent_face(self):
         obs=sample(lambda i:[face(),face(x=700,w=90)])
         self.assertEqual(self.decide(obs,"Two people walking")["route"],"full")
+
+    def test_isolated_worker_failure_and_prompt_guard(self):
+        with TemporaryDirectory() as d:
+            root=Path(d)
+            source=root/"source.mp4"
+            source.touch()
+            fake=SimpleNamespace(stdout=json.dumps(dict(policy="face_route_v1",route="skip",
+                                                      box=None,reason="test")))
+            with patch.dict(os.environ,{"WAN2GP_LTX25_MSR_FACE_PYTHONPATH":str(root)}), \
+                 patch("subprocess.run",return_value=fake):
+                self.assertEqual(scan_source_faces(source,None,832,448,"A boat",True)["route"],"skip")
+                self.assertEqual(scan_source_faces(source,None,832,448,"A woman",True)["route"],"full")
+                self.assertEqual(scan_source_faces(source,None,832,448,"A boat",False)["route"],"full")
+            with patch.dict(os.environ,{"WAN2GP_LTX25_MSR_FACE_PYTHONPATH":str(root/"missing")}):
+                self.assertEqual(scan_source_faces(source,None,832,448,"A boat",True)["route"],"full")
 
     def test_skip_chain_is_byte_identical(self):
         class Model:

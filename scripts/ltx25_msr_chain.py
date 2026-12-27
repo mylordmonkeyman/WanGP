@@ -9,6 +9,9 @@ import os
 from pathlib import Path
 import time
 import weakref
+from fractions import Fraction
+
+import numpy as np
 
 from scripts import ltx25_motion_desmear as full
 from scripts.ltx25_msr_full import (adaptive_holds, plan_windows, prepare_window_raw,
@@ -73,6 +76,52 @@ def prepare_followup(job, source, settings):
     return info, windows, paths, counts
 
 
+class DirectWindowSink:
+    """Recover only kept RGB frames, convert once to YUV for the existing fusion.
+
+    No intermediate H.264 or audio files. The original T2V MP4 is unchanged,
+    but the refined pixels need not be byte-identical to the encoded control.
+    """
+    def __init__(self, paths, info):
+        self.info = info
+        self.manifests = {f"msr-{p.name}": json.loads((p / "manifest.json").read_text())
+                          for p in paths}
+        self.clips = {}
+        self.seconds = 0.0
+
+    def __call__(self, name, rgb, fps):
+        t = time.monotonic()
+        if name not in self.manifests or name in self.clips:
+            raise ValueError("Unexpected or duplicate MSR direct output")
+        manifest = self.manifests[name]
+        info = self.info
+        expected = (manifest["expanded_frames"], info["height"], info["width"], 3)
+        if (not isinstance(rgb, np.ndarray) or rgb.dtype != np.uint8 or rgb.shape != expected
+                or Fraction(str(fps)) != Fraction(info["fps"])):
+            raise ValueError("MSR direct RGB geometry, dtype or FPS mismatch")
+        indices = full.recovery_indices(manifest["holds"])
+        if len(indices) != manifest["source_info"]["frames"] or max(indices) >= len(rgb):
+            raise ValueError("MSR direct recovery indices mismatch")
+        selected = np.ascontiguousarray(rgb[indices])
+        raw = full.run_command(["ffmpeg", "-v", "error", "-f", "rawvideo",
+                                "-pixel_format", "rgb24", "-video_size",
+                                f"{info['width']}x{info['height']}", "-framerate", info["fps"],
+                                "-i", "pipe:0", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"],
+                               input=selected.tobytes(), capture_output=True).stdout
+        size = info["width"] * info["height"] * 3 // 2
+        if len(raw) != len(indices) * size:
+            raise RuntimeError("MSR direct YUV conversion length mismatch")
+        self.clips[name] = np.frombuffer(raw, np.uint8).reshape(len(indices), size)
+        self.seconds += time.monotonic() - t
+        print(f"[LTX25_MSR_DIRECT] {name}: {len(rgb)} -> {len(indices)} frames", flush=True)
+
+    def finish(self, paths):
+        names = [f"msr-{p.name}" for p in paths]
+        if set(self.clips) != set(names):
+            raise RuntimeError("Missing direct MSR window output")
+        return [self.clips[name] for name in names]
+
+
 def run_chain(queue, state, args, config, parse_settings, process, get_model):
     """Called only by the CLI after ordinary initial settings parsing."""
     if (not args.offline or not args.output_dir or len(queue) != 1
@@ -106,6 +155,10 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
     if error or len(followup or []) != len(paths):
         raise RuntimeError(f"MSR follow-up validation failed: {error}")
     t2 = time.monotonic()
+    direct = os.environ.get("WAN2GP_LTX25_MSR_DIRECT") == "1"
+    sink = DirectWindowSink(paths, info) if direct else None
+    if sink is not None:
+        state["gen"]["_ltx25_msr_frame_sink"] = sink
     env = "WAN2GP_LTX25_MSR_QUEUE_MANIFEST"
     os.environ[env] = str(job / "anchor-manifest.json")
     try:
@@ -113,11 +166,17 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
             return False
     finally:
         os.environ.pop(env, None)
+        state["gen"].pop("_ltx25_msr_frame_sink", None)
     t3 = time.monotonic()
     if loaded() is None or get_model() is not loaded():
         raise RuntimeError("Checkpoint instance changed during MSR; reuse was not demonstrated")
     print("[LTX25_MSR_CHAIN] transformer model instance reused", flush=True)
-    clips = [recover_raw(path, job / f"msr-{path.name}.mp4") for path in paths]
+    if sink is not None:
+        if list(job.glob("msr-window-*.mp4")):
+            raise RuntimeError("Direct MSR unexpectedly wrote intermediate MP4 files")
+        clips = sink.finish(paths)
+    else:
+        clips = [recover_raw(path, job / f"msr-{path.name}.mp4") for path in paths]
     fused = fuse_windows(info["frames"], windows, clips)
     result = job / "msr-adaptive-chained.mp4"
     full.encode(result, fused, range(info["frames"]), info, source)
@@ -126,7 +185,8 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
     metrics = dict(source_info=info, windows=windows, expanded_frames=counts,
                    source_wall_seconds=t1-t0, preparation_wall_seconds=t2-t1,
                    msr_queue_wall_seconds=t3-t2, recovery_wall_seconds=time.monotonic()-t3,
-                   total_wall_seconds=time.monotonic()-t0, checkpoint_instance_reused=True)
+                   total_wall_seconds=time.monotonic()-t0, checkpoint_instance_reused=True,
+                   direct_windows=direct, window_capture_wall_seconds=sink.seconds if direct else None)
     full.write_json(job / "benchmark.json", metrics)
     print("[LTX25_MSR_CHAIN]", json.dumps(metrics), flush=True)
     return True

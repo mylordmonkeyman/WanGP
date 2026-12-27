@@ -1908,6 +1908,19 @@ class LTX2:
                     or hdr_transform or image_start is None or image_end is not None
                     or not any(os.path.basename(str(p)) == msr_lora for p in (loras_selected or []))):
                 raise ValueError("WAN2GP_LTX25_MSR_INIT_VIDEO requires LTX 2.5 distilled, single stage, first-frame image and the WanGP MSR V1 LoRA")
+        integrated_msr_test = os.environ.get("WAN2GP_LTX25_MSR_STAGE2_TEST")
+        if integrated_msr_test:
+            from shared.utils.ltx25_msr_stage2 import validate_loaded
+            if (self.base_model_type != "ltx2_25_22B" or not distill
+                    or not isinstance(self.pipeline, DistilledPipeline) or skip_stage_2
+                    or msr_init_video or hdr_transform or images or guiding_images
+                    or video_conditioning is not None or audio_conditionings
+                    or layout_to_render or int(frame_num) != 121
+                    or (target_width,target_height) != (832,448) or float(fps) != 24.0):
+                raise ValueError("Integrated MSR qualification requires ordinary 121-frame two-stage LTX 2.5 distilled T2V at 832x448/24fps")
+            adapter_model, _ = self.get_trans_lora()
+            validate_loaded(integrated_msr_test, loras_selected,
+                            len(getattr(adapter_model, "_loras_adapters", {}) or {}))
         if hdr_transform == "acescct":
             pipeline_output = convert_sdr_to_hdr(self.model, self.video_encoder, self.video_decoder, self.pipeline.pipeline_components, self.device, input_frames, prefix_frames_count if images else 0, images, hdr_scene_context[0], int(frame_num), target_height, target_width, float(fps), int(seed), tiling_config=tiling_config, loras_slists=loras_slists, callback=callback, set_progress_status=set_progress_status, interrupt_check=interrupt_check, custom_sigmas=custom_sigmas), None
         elif isinstance(self.pipeline, TI2VidTwoStagesPipeline):

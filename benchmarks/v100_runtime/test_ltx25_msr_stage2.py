@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 from shared.utils.loras_mutipliers import parse_loras_multipliers
-from shared.utils.ltx25_msr_stage2 import CASES,LORA,LATENT_SIGMAS,audit_stage,validate_loaded,verify_stage,phase_switch
+from shared.utils.ltx25_msr_stage2 import CASES,LORA,LATENT_SIGMAS,DFR_CASES,DFR_LORA,DFR_POSITIONS,audit_stage,validate_loaded,verify_stage,phase_switch
 from scripts.ltx25_msr_stage2_compare import settings_for,verify_log
 
 
@@ -57,6 +57,44 @@ class Stage2Test(unittest.TestCase):
                     ("(2 calls)","(3 calls)"),("[1.0, 1.0]","[0.0, 1.0]")):
             with self.assertRaises(RuntimeError):
                 verify_log(log.replace(a,b),"latent")
+
+    def test_dfr_schedule_and_decoder_selection(self):
+        for mode in DFR_CASES:
+            opts=settings_for(self.base(),mode)
+            self.assertEqual(opts["activated_loras"],[DFR_LORA])
+            self.assertEqual(opts["config"], "vae=NAD Diffusion Decoder" if mode=="dfr-nad" else "")
+            first,slists,error=parse_loras_multipliers(opts["loras_multipliers"],1,8,nb_phases=2)
+            self.assertFalse(error)
+            self.assertEqual(first,[0.])
+            self.assertEqual(verify_stage(mode,slists,1,8),[0.]*8)
+            self.assertEqual(verify_stage(mode,slists,2,3),[0.5]*3)
+            validate_loaded(mode,[DFR_LORA],1)
+            with self.assertRaises(ValueError):
+                validate_loaded(mode,[LORA],1)
+            with self.assertRaises(ValueError):
+                verify_stage(mode,slists,3,2)
+
+    def test_dfr_log_requires_both_keyframe_stages_and_requested_decoder(self):
+        for mode in DFR_CASES:
+            decoder = "nad-keyframes" if mode=="dfr-nad" else "standard"
+            log="\n".join([
+                f"[LTX25_MSR_STAGE2_TEST] case={mode} stage=1 schedule={str([0.]*8)}",
+                f"[LTX25_MSR_STAGE2_TEST] case={mode} stage=2 schedule=[0.5, 0.5, 0.5]",
+                f"[LTX25_DFR] stage=1 positions={list(DFR_POSITIONS)}",
+                "[LTX25_DFR] stage=1 planes=5 verified",
+                "[LTX25_DFR] stage=2 reference=half-res downscale=2 seeded_planes=5 sampler=ancestral",
+                f"[LTX25_DFR] stage=2 planes=5 verified decode={decoder} audio=stage1",
+                "[WAN2GP][LTX2][bench] transformer pass1: 30.000s (8 calls)",
+                "[WAN2GP][LTX2][bench] transformer pass2: 20.000s (3 calls)",
+                "Queue completed: 1/1 tasks"
+            ])
+            self.assertEqual(verify_log(log,mode)["stage2_transformer_seconds"],20.)
+            with self.assertRaises(RuntimeError):
+                verify_log(log.replace("seeded_planes=5","seeded_planes=0"),mode)
+            with self.assertRaises(RuntimeError):
+                verify_log(log.replace(f"decode={decoder}","decode=unknown"),mode)
+            with self.assertRaises(RuntimeError):
+                verify_log(log.replace("(3 calls)","(4 calls)"),mode)
 
     def test_control(self):
         opts=settings_for(self.base(),"control")

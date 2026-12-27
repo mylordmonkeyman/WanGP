@@ -858,9 +858,14 @@ class DistilledPipeline:
                 torch.cuda.synchronize(self.device)
                 print(f"[LTX25_MSR_VAE_CHUNK] completed chunk_frames={chunk_frames} seconds={time.monotonic()-encode_start:.3f}", flush=True)
             del pixels
-            stage_1_sigmas = torch.tensor([0.725, 0.421875, 0.0], dtype=torch.float32, device=self.device)
+            from shared.utils.ltx25_msr_steps import selected_sigmas
+            mixed_steps = os.environ.get("WAN2GP_LTX25_MSR_ADAPTIVE_STEPS") == "1"
+            msr_sigmas = selected_sigmas(msr_init_video, mixed_steps, os.environ.get("WAN2GP_LTX25_MSR_QUEUE_MANIFEST"))
+            stage_1_sigmas = torch.tensor(msr_sigmas, dtype=torch.float32, device=self.device)
+            if mixed_steps:
+                print(f"[LTX25_MSR_STEPS] {Path(msr_init_video).parent.name} steps={len(msr_sigmas)-1} sigmas={list(msr_sigmas)}", flush=True)
             print("[LTX25_MSR_REGEN] initial video latent", tuple(initial_video_latent.shape),
-                  "sigmas=[0.725, 0.421875, 0.0], Euler ancestral, first-frame anchor", flush=True)
+                  f"sigmas={list(msr_sigmas)}, Euler ancestral, first-frame anchor", flush=True)
         pass_no = stage_1_pass_no
         if loras_slists is not None:
             stage_1_steps = len(stage_1_sigmas) - 1

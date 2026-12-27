@@ -8,6 +8,10 @@ def validate_box(box, width, height):
     if len(box) != 4 or any(type(v) is not int or v % 32 for v in box):
         raise ValueError("MSR ROI must be x,y,width,height, all multiples of 32")
     x, y, w, h = box
+    # WanGP floors the canvas to vae_block_size=64 before resizing anchors.
+    # LTX's non-alpha generation also rounds model dimensions to 64.
+    if w % 64 or h % 64:
+        raise ValueError("MSR ROI width and height must be multiples of 64 for WanGP LTX")
     if (x < 0 or y < 0 or w < 384 or h < 256
             or x+w > width or y+h > height or w*h > .60*width*height):
         raise ValueError("MSR ROI outside bounds, too small, or exceeds 60% of source area")
@@ -72,7 +76,7 @@ def stable_box(boxes, width, height, margin=64):
     def axis(lo, hi, limit, minimum):
         lo = max(0, (lo//32)*32)
         hi = min(limit, math.ceil(hi/32)*32)
-        size = max(minimum, hi-lo)
+        size = max(minimum, math.ceil((hi-lo)/64)*64)
         start = max(0, min(limit-size, ((lo+hi-size)//64)*32))
         if start+size < hi:
             start = hi-size

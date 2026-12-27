@@ -21,7 +21,23 @@ MAX_PIXELS = 1280 * 768
 
 
 def run_command(args, **kwargs):
-    return subprocess.run([str(x) for x in args], check=True, **kwargs)
+    cmd = [str(x) for x in args]
+    # Raw frame transport has no need for large encoder thread pools. In a
+    # resident WanGP process FFmpeg's automatic CPU thread count can fail.
+    if Path(cmd[0]).name == "ffmpeg" and cmd[-3:-1] == ["-f", "rawvideo"]:
+        cmd[1:1] = ["-filter_threads", "1"]
+        i = cmd.index("-i")
+        cmd[i:i] = ["-threads:v", "2"]
+        cmd[-1:-1] = ["-c:v", "rawvideo", "-threads:v", "1"]
+    try:
+        return subprocess.run(cmd, check=True, **kwargs)
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode(errors="replace")
+        if stderr:
+            print(f"[MSR subprocess stderr] {stderr.strip()}", file=sys.stderr, flush=True)
+        raise
 
 
 def probe(path, limit=MAX_FRAMES):

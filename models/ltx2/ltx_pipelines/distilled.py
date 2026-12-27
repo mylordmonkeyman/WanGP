@@ -197,6 +197,11 @@ def _load_msr_regen_pixels(path, width, height, frames, fps):
             and 0 < width * height <= 832 * 480):
         raise ValueError("MSR regeneration requires 9-97 frames (8n+1), at most 832x480 pixels total, aligned to 32")
     path = str(Path(path).resolve(strict=True))
+    if Path(path).name == "source-rgb.npy":
+        from shared.utils.ltx25_msr_queue import load_raw_msr_frames
+        rgb = load_raw_msr_frames(path, width, height, frames, fps)
+        print("[LTX25_MSR_RAW] exact RGB source and temporal holds", flush=True)
+        return torch.from_numpy(rgb).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
          "-show_entries", "stream=width,height,nb_read_frames,avg_frame_rate,r_frame_rate",

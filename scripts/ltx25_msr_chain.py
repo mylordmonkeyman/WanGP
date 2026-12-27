@@ -46,6 +46,19 @@ def prepare_followup(job, source, settings):
         raise ValueError("Unexpected source geometry/audio; MSR chain stopped")
     frames = full.decode(source, info)
     scores = full.motion_scores(frames, info["width"], info["height"])
+    render_info = info
+    request = os.environ.get("WAN2GP_LTX25_MSR_ROI")
+    if request:
+        from shared.utils.ltx25_msr_roi import select_box, crop_frames
+        box, reason = select_box(request, frames, info["width"], info["height"])
+        if box is not None:
+            frames = crop_frames(frames, info["width"], info["height"], box)
+            render_info = dict(info, width=box[2], height=box[3])
+        roi = dict(request=request, box=box, reason=reason, render_info=render_info,
+                   area_fraction=render_info["width"]*render_info["height"]/(info["width"]*info["height"]),
+                   feather=64)
+        full.write_json(job / "roi.json", roi)
+        print("[LTX25_MSR_ROI]", json.dumps(roi), flush=True)
     windows = plan_windows(info["frames"])
     mixed_steps = os.environ.get("WAN2GP_LTX25_MSR_ADAPTIVE_STEPS") == "1"
     if mixed_steps:
@@ -56,7 +69,7 @@ def prepare_followup(job, source, settings):
     for i, (lo, hi) in enumerate(windows, 1):
         path = job / f"window-{i:02d}"
         holds = adaptive_holds(scores[lo:hi], 73)
-        expanded = prepare_window_raw(path, frames, info, lo, hi, holds, scores[lo:hi])
+        expanded = prepare_window_raw(path, frames, render_info, lo, hi, holds, scores[lo:hi])
         if mixed_steps:
             manifest_path = path / "manifest.json"
             manifest = json.loads(manifest_path.read_text())
@@ -71,7 +84,7 @@ def prepare_followup(job, source, settings):
         opt = dict(settings, model_type=MODEL, image_mode=0, image_prompt_type="S",
                    image_start=str(path / "anchor.png"), image_end=None,
                    video_prompt_type="", audio_prompt_type="", input_video_strength=1.0,
-                   resolution=f"{info['width']}x{info['height']}",
+                   resolution=f"{render_info['width']}x{render_info['height']}",
                    video_length=expanded["frames"], force_fps=info["fps"],
                    guidance_phases=1, num_inference_steps=8, custom_sigmas="",
                    guidance_scale=1.0, audio_guidance_scale=1.0,
@@ -147,6 +160,10 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
     job = Path(args.output_dir).resolve(strict=True)
     if any(job.iterdir()):
         raise ValueError("MSR chain requires an empty output directory")
+    direct = os.environ.get("WAN2GP_LTX25_MSR_DIRECT") == "1"
+    if os.environ.get("WAN2GP_LTX25_MSR_ROI") and (
+            not direct or os.environ.get("WAN2GP_LTX25_MSR_ADAPTIVE_STEPS") == "1"):
+        raise ValueError("MSR ROI requires direct window capture and the two-step schedule")
     t0 = time.monotonic()
     state["gen"]["_ltx25_msr_retain"] = True
     try:
@@ -166,8 +183,9 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
     if error or len(followup or []) != len(paths):
         raise RuntimeError(f"MSR follow-up validation failed: {error}")
     t2 = time.monotonic()
-    direct = os.environ.get("WAN2GP_LTX25_MSR_DIRECT") == "1"
-    sink = DirectWindowSink(paths, info) if direct else None
+    roi = json.loads((job / "roi.json").read_text()) if (job / "roi.json").is_file() else None
+    render_info = roi["render_info"] if roi else info
+    sink = DirectWindowSink(paths, render_info) if direct else None
     if sink is not None:
         state["gen"]["_ltx25_msr_frame_sink"] = sink
     env = "WAN2GP_LTX25_MSR_QUEUE_MANIFEST"
@@ -189,6 +207,10 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
     else:
         clips = [recover_raw(path, job / f"msr-{path.name}.mp4") for path in paths]
     fused = fuse_windows(info["frames"], windows, clips)
+    if roi and roi["box"] is not None:
+        from shared.utils.ltx25_msr_roi import compose_roi
+        fused = compose_roi(full.decode(source, info), fused, info["width"], info["height"],
+                            roi["box"], feather=roi["feather"])
     result = job / "msr-adaptive-chained.mp4"
     full.encode(result, fused, range(info["frames"]), info, source)
     if full.probe(result, limit=121) != info:
@@ -198,6 +220,8 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
                    msr_queue_wall_seconds=t3-t2, recovery_wall_seconds=time.monotonic()-t3,
                    total_wall_seconds=time.monotonic()-t0, checkpoint_instance_reused=True,
                    direct_windows=direct, window_capture_wall_seconds=sink.seconds if direct else None)
+    if roi:
+        metrics["roi"] = roi
     if os.environ.get("WAN2GP_LTX25_MSR_ADAPTIVE_STEPS") == "1":
         metrics["msr_steps"] = [json.loads((path / "manifest.json").read_text())["msr_steps"] for path in paths]
         metrics["msr_steps_policy"] = "relative_mean_motion_v1"

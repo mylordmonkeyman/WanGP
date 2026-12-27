@@ -955,6 +955,8 @@ def encode_video(
     tiling_config: TilingConfig | None = None,
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
+    *,
+    encode_chunk_frames: int = ENCODE_CHUNK_FRAMES,
 ) -> torch.Tensor:
     """
     Encode a video tensor with the given encoder, optionally using spatial/temporal tiling.
@@ -981,7 +983,8 @@ def encode_video(
     shape = (batch, getattr(video_encoder, "latent_channels", 128), 1 + (frames - 1) // scale.time, height // scale.height, width // scale.width)
     spatial = tiling_config.spatial_config
     tiles = _stream_tiles(shape, tiling_config, ENCODE_TILE_AREA, 0, 1, device, spatial.encode_tile_latents if spatial is not None else None)
-    chunks = [(0, 1)] + [(start, min(start + ENCODE_CHUNK_FRAMES, frames)) for start in range(1, frames, ENCODE_CHUNK_FRAMES)]
+    from shared.utils.ltx25_msr_vae import encode_chunks
+    chunks = encode_chunks(frames, encode_chunk_frames)
     output = weights = None
     with vae_encoding_progress(len(tiles) * len(chunks), video_encoder, enabled=frames > 1):
         for tile in tiles:

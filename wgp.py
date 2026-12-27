@@ -9706,13 +9706,22 @@ def generate_media(
                 if msr_sink is not None:
                     # CLI-only bounded MSR window: the chain owns recovery, fusion and audio.
                     # Still run the normal task cleanup below; never write intermediate media.
-                    if (model_type != "ltx2_25_22B_distilled" or audio_only or is_image
-                            or mesh_outputs or world_only or sample_is_hdr or video_file is not None
-                            or continued_video is not None or sliding_window or total_windows != 1
-                            or window_no != 1 or total_generation != 1 or repeat_no != 1
-                            or spatial_upsampling or temporal_upsampling or postprocess_audio
-                            or film_grain_intensity > 0 or side_files or sample.dtype != torch.uint8):
-                        raise RuntimeError("Unsupported MSR direct window output")
+                    # An I2V first-frame anchor sets sliding_window=True even for
+                    # one ordinary output window. The sink validates exact frame
+                    # count/geometry after normal overlap handling.
+                    unsupported = {
+                        "model_type": model_type != "ltx2_25_22B_distilled",
+                        "non_sdr_video": audio_only or is_image or mesh_outputs or world_only or sample_is_hdr,
+                        "external_video": video_file is not None or continued_video is not None,
+                        "multi_window": total_windows != 1 or window_no != 1,
+                        "multi_sample": total_generation != 1 or repeat_no != 1,
+                        "postprocess": bool(spatial_upsampling or temporal_upsampling or postprocess_audio or film_grain_intensity > 0),
+                        "side_files": bool(side_files),
+                        "dtype_or_shape": sample.dtype != torch.uint8 or sample.ndim != 4 or sample.shape[0] != 3,
+                    }
+                    invalid = [key for key, value in unsupported.items() if value]
+                    if invalid:
+                        raise RuntimeError(f"Unsupported MSR direct window output: {', '.join(invalid)}; model={model_type}, shape={tuple(sample.shape)}, dtype={sample.dtype}, windows={window_no}/{total_windows}, sliding={sliding_window}, repeat={repeat_no}/{total_generation}")
                     msr_sink(output_filename, sample.detach().cpu().permute(1, 2, 3, 0).numpy(), output_fps)
                     sample = None
                     break
@@ -10586,6 +10595,9 @@ def process_tasks_cli(queue, state, retain_for_followup=False):
         else:
             failed += 1
             notification_run.task_failed()
+            if gen.get("_ltx25_msr_frame_sink") is not None:
+                print("[LTX25_MSR_DIRECT] stopping after failed window", flush=True)
+                break
 
     gen["queue"] = []
     if not retain_for_followup:

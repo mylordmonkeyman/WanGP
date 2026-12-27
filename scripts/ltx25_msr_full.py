@@ -20,6 +20,7 @@ import numpy as np
 from scripts import ltx25_motion_desmear as full
 from scripts import ltx25_targeted_desmear as targeted
 from scripts.ltx25_msr_test import MODEL, LORA
+from shared.utils.ltx25_msr_queue import file_anchor_digest
 
 
 def plan_windows(n, size=45, overlap=7):
@@ -122,12 +123,69 @@ def run_window(path, settings, config, uuid):
     return full.decode(recovered, full.probe(recovered))
 
 
+def run_batch(job, paths, options, config, uuid):
+    """One offline process, exact anchor-to-input routing, unique output names."""
+    anchors = {}
+    for path, opts in zip(paths, options):
+        digest = file_anchor_digest(path / "anchor.png")
+        if digest in anchors:
+            raise ValueError("Identical window anchors are ambiguous in this batch experiment")
+        anchors[digest] = str((path / "expanded.mp4").relative_to(job))
+        opts["output_filename"] = f"msr-{path.name}"
+        full.write_json(path / "settings.json", opts)
+    full.write_json(job / "anchor-manifest.json", dict(version=1, anchors=anchors))
+    full.write_json(job / "queue.json", options)
+    render = job / "render"
+    render.mkdir()
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=uuid,
+               WAN2GP_LTX25_MSR_QUEUE_MANIFEST=str(job / "anchor-manifest.json"))
+    env.pop("WAN2GP_LTX25_MSR_INIT_VIDEO", None)
+    cmd = [sys.executable, "-u", "wgp.py", "--offline", "--config", str(config),
+           "--process", str(job / "queue.json"), "--output-dir", str(render),
+           "--gpu", "cuda:0", "--profile", "1", "--attention", "sdpa",
+           "--no-prevent-power-throttling", "--no-deepy-scheduler"]
+    t = time.monotonic()
+    with (job / "batch.log").open("w") as log:
+        with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, errors="replace") as proc:
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                log.write(line)
+                log.flush()
+            if proc.wait():
+                raise RuntimeError("Batched MSR generation failed")
+    queue_seconds = time.monotonic()-t
+    log = (job / "batch.log").read_text()
+    n = len(paths)
+    if (f"Queue completed: {n}/{n} tasks" not in log
+            or log.count("[LTX25_MSR_REGEN]") != n
+            or log.count("[LTX25_MSR_QUEUE]") != n
+            or LORA not in log):
+        raise RuntimeError("Not all batched MSR tasks were confirmed")
+    expected = {f"msr-{path.name}.mp4" for path in paths}
+    if {p.name for p in render.glob("*.mp4")} != expected:
+        raise RuntimeError("Unexpected or missing uniquely named batch outputs")
+    clips = []
+    t = time.monotonic()
+    for path in paths:
+        if f"{file_anchor_digest(path / 'anchor.png')} {path / 'expanded.mp4'}" not in log:
+            raise RuntimeError(f"Missing exact anchor routing marker: {path}")
+        recovered = path / "recovered.mp4"
+        full.recover(path, render / f"msr-{path.name}.mp4", recovered)
+        clips.append(full.decode(recovered, full.probe(recovered)))
+    return clips, dict(queue_wall_seconds=queue_seconds,
+                       recovery_wall_seconds=time.monotonic()-t,
+                       checkpoint_load_messages=log.count("Loading Model '"))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run-dir", type=Path, required=True)
     p.add_argument("--baseline-job", type=Path, required=True)
     p.add_argument("--gpu-uuid", required=True)
     p.add_argument("--execute", action="store_true")
+    p.add_argument("--batch", action="store_true", help="Keep all MSR windows in a single WanGP process")
+    p.add_argument("--serial-job", type=Path, help="Completed serial full-video MSR comparison")
     a = p.parse_args()
     if not a.execute or not a.gpu_uuid.startswith("GPU-"):
         p.error("GPU work requires --execute and GPU UUID")
@@ -163,14 +221,29 @@ def main():
     if not (Path(cfg["loras_root"]) / "ltx2" / LORA).is_file():
         p.error("MSR LoRA missing from baseline config")
     cfg.update(enabled_plugins=[], preload_model_policy=[])
+    if a.batch:
+        cfg.update(keep_models_loaded=True, keep_loras_loaded="on")
     frames = full.decode(source, info)
     windows = plan_windows(info["frames"])
-    job = root / "head2head/market" / time.strftime("msr-full-%Y%m%d-%H%M%S")
+    serial = None
+    if a.serial_job is not None:
+        if not a.batch:
+            p.error("--serial-job requires --batch")
+        serial = a.serial_job.resolve(strict=True)
+        serial_meta = json.loads((serial / "benchmark.json").read_text())
+        if (serial_meta["source_sha256"] != meta["sha256"]
+                or serial_meta["windows"] != [list(w) for w in windows]
+                or full.probe(serial / "msr-full.mp4") != info):
+            p.error("Serial comparison source or windows do not match")
+    prefix = "msr-batch-" if a.batch else "msr-full-"
+    job = root / "head2head/market" / time.strftime(prefix + "%Y%m%d-%H%M%S")
     job.mkdir()
     config = job / "config"
     config.mkdir()
     full.write_json(config / "wgp_config.json", cfg)
     durations, clips = [], []
+    paths, options = [], []
+    batch_metrics = {}
     t0 = time.monotonic()
     print(f"MSR full job: {job}; source windows: {windows}", flush=True)
     for i, (lo, hi) in enumerate(windows, 1):
@@ -180,11 +253,18 @@ def main():
         opts = dict(settings, image_start=str(path / "anchor.png"),
                     video_length=e_info["frames"], output_filename="")
         print(f"Window {i}/{len(windows)} [{lo},{hi}): {e_info['frames']} render frames", flush=True)
-        clips.append(run_window(path, opts, config, a.gpu_uuid))
+        if a.batch:
+            paths.append(path)
+            options.append(opts)
+        else:
+            clips.append(run_window(path, opts, config, a.gpu_uuid))
         durations.append(time.monotonic()-t)
-        print(f"Window {i} complete in {durations[-1]:.1f}s", flush=True)
+        print(f"Window {i} {'prepared' if a.batch else 'complete'} in {durations[-1]:.1f}s", flush=True)
+    if a.batch:
+        clips, batch_metrics = run_batch(job, paths, options, config, a.gpu_uuid)
+        batch_metrics["preparation_wall_seconds"] = sum(durations)
     fused = fuse_windows(info["frames"], windows, clips)
-    result = job / "msr-full.mp4"
+    result = job / ("msr-batch.mp4" if a.batch else "msr-full.mp4")
     full.encode(result, fused, range(info["frames"]), info, source)
     if full.probe(result, limit=121) != info:
         raise RuntimeError("Full clip frame/audio validation failed")
@@ -193,16 +273,25 @@ def main():
     shutil.copy2(base / "generation.log", job / "targeted.log")
     full.write_json(job / "benchmark.json", dict(windows=windows,
         expanded_frames=[sum(window_holds(hi-lo)) for lo, hi in windows],
-        window_wall_seconds=durations, total_wall_seconds=time.monotonic()-t0,
-        source_info=info, source_sha256=meta["sha256"]))
-    with zipfile.ZipFile(job / "msr-full-comparison.zip", "w", zipfile.ZIP_STORED) as archive:
-        for name in ("original.mp4", "msr-targeted.mp4", "msr-full.mp4", "benchmark.json", "targeted.log"):
+        window_wall_seconds=durations if not a.batch else None, total_wall_seconds=time.monotonic()-t0,
+        source_info=info, source_sha256=meta["sha256"], batch=a.batch, **batch_metrics))
+    names = ["original.mp4", "msr-targeted.mp4", result.name, "benchmark.json", "targeted.log"]
+    if a.batch:
+        names += ["batch.log", "queue.json", "anchor-manifest.json"]
+    if serial is not None:
+        shutil.copy2(serial / "msr-full.mp4", job / "msr-serial.mp4")
+        shutil.copy2(serial / "benchmark.json", job / "serial-benchmark.json")
+        names += ["msr-serial.mp4", "serial-benchmark.json"]
+    archive_path = job / ("msr-batch-comparison.zip" if a.batch else "msr-full-comparison.zip")
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_STORED) as archive:
+        for name in names:
             archive.write(job / name, name)
         for path in sorted(job.glob("window-*")):
             for name in ("generation.log", "settings.json", "manifest.json"):
-                archive.write(path / name, f"{path.name}/{name}")
+                if (path / name).is_file():
+                    archive.write(path / name, f"{path.name}/{name}")
     print((job / "benchmark.json").read_text(), flush=True)
-    print("Comparison ZIP:", job / "msr-full-comparison.zip", flush=True)
+    print("Comparison ZIP:", archive_path, flush=True)
 
 
 if __name__ == "__main__":

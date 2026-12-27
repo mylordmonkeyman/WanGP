@@ -21,6 +21,7 @@ from scripts import ltx25_motion_desmear as full
 from scripts import ltx25_targeted_desmear as targeted
 from scripts.ltx25_msr_test import MODEL, LORA
 from shared.utils.ltx25_msr_queue import file_anchor_digest
+from PIL import Image
 
 
 def plan_windows(n, size=45, overlap=7):
@@ -92,6 +93,43 @@ def prepare_window(path, frames, info, lo, hi):
     return e_info
 
 
+def prepare_window_raw(path, frames, info, lo, hi):
+    """Convert the original YUV once and store only distinct RGB source frames."""
+    path.mkdir()
+    local = frames[lo:hi]
+    n = hi-lo
+    holds = window_holds(n)
+    raw = full.run_command(["ffmpeg", "-v", "error", "-f", "rawvideo",
+                            "-pixel_format", "yuv420p", "-video_size",
+                            f"{info['width']}x{info['height']}", "-framerate", info["fps"],
+                            "-i", "pipe:0", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"],
+                           input=local.tobytes(), capture_output=True).stdout
+    if len(raw) != n*info["width"]*info["height"]*3:
+        raise ValueError("Raw MSR RGB conversion length mismatch")
+    rgb = np.frombuffer(raw, np.uint8).reshape(n, info["height"], info["width"], 3)
+    np.save(path / "source-rgb.npy", rgb, allow_pickle=False)
+    Image.fromarray(rgb[0]).save(path / "anchor.png")
+    source_info = dict(info, frames=n, audio_streams=0)
+    full.write_json(path / "manifest.json", dict(
+        source_info=source_info, holds=holds, expanded_frames=sum(holds),
+        mode="msr_full_raw", seed=20261226, source_bounds=[lo, hi]))
+    return dict(source_info, frames=sum(holds))
+
+
+def recover_raw(path, rendered):
+    """Return recovered YUV frames directly, avoiding lossless re-encode/decode."""
+    manifest = json.loads((path / "manifest.json").read_text())
+    info = manifest["source_info"]
+    actual = full.probe(rendered)
+    if (actual["frames"] != manifest["expanded_frames"]
+            or any(actual[k] != info[k] for k in ("width", "height", "fps"))):
+        raise ValueError("Raw MSR render geometry mismatch")
+    indices = full.recovery_indices(manifest["holds"])
+    if len(indices) != info["frames"] or max(indices) >= actual["frames"]:
+        raise ValueError("Raw MSR recovery indices mismatch")
+    return full.decode(rendered, actual)[indices]
+
+
 def run_window(path, settings, config, uuid):
     render = path / "render"
     render.mkdir()
@@ -123,14 +161,15 @@ def run_window(path, settings, config, uuid):
     return full.decode(recovered, full.probe(recovered))
 
 
-def run_batch(job, paths, options, config, uuid):
+def run_batch(job, paths, options, config, uuid, raw=False):
     """One offline process, exact anchor-to-input routing, unique output names."""
     anchors = {}
     for path, opts in zip(paths, options):
         digest = file_anchor_digest(path / "anchor.png")
         if digest in anchors:
             raise ValueError("Identical window anchors are ambiguous in this batch experiment")
-        anchors[digest] = str((path / "expanded.mp4").relative_to(job))
+        source_name = "source-rgb.npy" if raw else "expanded.mp4"
+        anchors[digest] = str((path / source_name).relative_to(job))
         opts["output_filename"] = f"msr-{path.name}"
         full.write_json(path / "settings.json", opts)
     full.write_json(job / "anchor-manifest.json", dict(version=1, anchors=anchors))
@@ -162,17 +201,24 @@ def run_batch(job, paths, options, config, uuid):
             or log.count("[LTX25_MSR_QUEUE]") != n
             or LORA not in log):
         raise RuntimeError("Not all batched MSR tasks were confirmed")
+    if raw and log.count("[LTX25_MSR_RAW]") != n:
+        raise RuntimeError("Not all raw MSR inputs were confirmed")
     expected = {f"msr-{path.name}.mp4" for path in paths}
     if {p.name for p in render.glob("*.mp4")} != expected:
         raise RuntimeError("Unexpected or missing uniquely named batch outputs")
     clips = []
     t = time.monotonic()
     for path in paths:
-        if f"{file_anchor_digest(path / 'anchor.png')} {path / 'expanded.mp4'}" not in log:
+        source_name = "source-rgb.npy" if raw else "expanded.mp4"
+        if f"{file_anchor_digest(path / 'anchor.png')} {path / source_name}" not in log:
             raise RuntimeError(f"Missing exact anchor routing marker: {path}")
-        recovered = path / "recovered.mp4"
-        full.recover(path, render / f"msr-{path.name}.mp4", recovered)
-        clips.append(full.decode(recovered, full.probe(recovered)))
+        rendered = render / f"msr-{path.name}.mp4"
+        if raw:
+            clips.append(recover_raw(path, rendered))
+        else:
+            recovered = path / "recovered.mp4"
+            full.recover(path, rendered, recovered)
+            clips.append(full.decode(recovered, full.probe(recovered)))
     return clips, dict(queue_wall_seconds=queue_seconds,
                        recovery_wall_seconds=time.monotonic()-t,
                        checkpoint_load_messages=log.count("Loading Model '"))
@@ -186,7 +232,11 @@ def main():
     p.add_argument("--execute", action="store_true")
     p.add_argument("--batch", action="store_true", help="Keep all MSR windows in a single WanGP process")
     p.add_argument("--serial-job", type=Path, help="Completed serial full-video MSR comparison")
+    p.add_argument("--raw", action="store_true", help="Use exact RGB array input and in-memory recovery (requires --batch)")
+    p.add_argument("--batch-baseline", type=Path, help="Previous MP4-based batch run for an exact comparison")
     a = p.parse_args()
+    if (a.raw and not a.batch) or (a.batch_baseline is not None and not a.raw):
+        p.error("--raw requires --batch; --batch-baseline is for the raw comparison")
     if not a.execute or not a.gpu_uuid.startswith("GPU-"):
         p.error("GPU work requires --execute and GPU UUID")
     gpu = subprocess.check_output(
@@ -235,7 +285,16 @@ def main():
                 or serial_meta["windows"] != [list(w) for w in windows]
                 or full.probe(serial / "msr-full.mp4") != info):
             p.error("Serial comparison source or windows do not match")
-    prefix = "msr-batch-" if a.batch else "msr-full-"
+    batch_baseline = None
+    if a.batch_baseline is not None:
+        batch_baseline = a.batch_baseline.resolve(strict=True)
+        old = json.loads((batch_baseline / "benchmark.json").read_text())
+        if (not old.get("batch") or old.get("raw")
+                or old["source_sha256"] != meta["sha256"]
+                or old["windows"] != [list(w) for w in windows]
+                or full.probe(batch_baseline / "msr-batch.mp4") != info):
+            p.error("Previous MP4 batch baseline geometry or source mismatch")
+    prefix = "msr-raw-" if a.raw else "msr-batch-" if a.batch else "msr-full-"
     job = root / "head2head/market" / time.strftime(prefix + "%Y%m%d-%H%M%S")
     job.mkdir()
     config = job / "config"
@@ -249,7 +308,7 @@ def main():
     for i, (lo, hi) in enumerate(windows, 1):
         path = job / f"window-{i:02d}"
         t = time.monotonic()
-        e_info = prepare_window(path, frames, info, lo, hi)
+        e_info = (prepare_window_raw if a.raw else prepare_window)(path, frames, info, lo, hi)
         opts = dict(settings, image_start=str(path / "anchor.png"),
                     video_length=e_info["frames"], output_filename="")
         print(f"Window {i}/{len(windows)} [{lo},{hi}): {e_info['frames']} render frames", flush=True)
@@ -261,10 +320,10 @@ def main():
         durations.append(time.monotonic()-t)
         print(f"Window {i} {'prepared' if a.batch else 'complete'} in {durations[-1]:.1f}s", flush=True)
     if a.batch:
-        clips, batch_metrics = run_batch(job, paths, options, config, a.gpu_uuid)
+        clips, batch_metrics = run_batch(job, paths, options, config, a.gpu_uuid, raw=a.raw)
         batch_metrics["preparation_wall_seconds"] = sum(durations)
     fused = fuse_windows(info["frames"], windows, clips)
-    result = job / ("msr-batch.mp4" if a.batch else "msr-full.mp4")
+    result = job / ("msr-raw.mp4" if a.raw else "msr-batch.mp4" if a.batch else "msr-full.mp4")
     full.encode(result, fused, range(info["frames"]), info, source)
     if full.probe(result, limit=121) != info:
         raise RuntimeError("Full clip frame/audio validation failed")
@@ -274,7 +333,7 @@ def main():
     full.write_json(job / "benchmark.json", dict(windows=windows,
         expanded_frames=[sum(window_holds(hi-lo)) for lo, hi in windows],
         window_wall_seconds=durations if not a.batch else None, total_wall_seconds=time.monotonic()-t0,
-        source_info=info, source_sha256=meta["sha256"], batch=a.batch, **batch_metrics))
+        source_info=info, source_sha256=meta["sha256"], batch=a.batch, raw=a.raw, **batch_metrics))
     names = ["original.mp4", "msr-targeted.mp4", result.name, "benchmark.json", "targeted.log"]
     if a.batch:
         names += ["batch.log", "queue.json", "anchor-manifest.json"]
@@ -282,7 +341,11 @@ def main():
         shutil.copy2(serial / "msr-full.mp4", job / "msr-serial.mp4")
         shutil.copy2(serial / "benchmark.json", job / "serial-benchmark.json")
         names += ["msr-serial.mp4", "serial-benchmark.json"]
-    archive_path = job / ("msr-batch-comparison.zip" if a.batch else "msr-full-comparison.zip")
+    if batch_baseline is not None:
+        shutil.copy2(batch_baseline / "msr-batch.mp4", job / "msr-batch-baseline.mp4")
+        shutil.copy2(batch_baseline / "benchmark.json", job / "batch-baseline-benchmark.json")
+        names += ["msr-batch-baseline.mp4", "batch-baseline-benchmark.json"]
+    archive_path = job / ("msr-raw-comparison.zip" if a.raw else "msr-batch-comparison.zip" if a.batch else "msr-full-comparison.zip")
     with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_STORED) as archive:
         for name in names:
             archive.write(job / name, name)

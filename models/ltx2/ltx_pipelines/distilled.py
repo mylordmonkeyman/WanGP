@@ -833,10 +833,30 @@ class DistilledPipeline:
             if set_progress_status is not None:
                 set_progress_status("MSR source video VAE encoding")
             pixels = _load_msr_regen_pixels(msr_init_video, width, height, num_frames, frame_rate)
+            from shared.utils.ltx25_msr_vae import select_encode_chunk
+            chunk_request = os.environ.get("WAN2GP_LTX25_MSR_ENCODE_CHUNK", "4")
+            chunk_frames = 4
+            if chunk_request != "4":
+                free_bytes = torch.cuda.mem_get_info(self.device)[0]
+                reclaimable = runtime.reclaimable_vram()
+                chunk_frames, chunk_reason = select_encode_chunk(
+                    chunk_request, capability=torch.cuda.get_device_capability(self.device),
+                    frames=num_frames, width=width, height=height,
+                    available_bytes=free_bytes + reclaimable,
+                    streamed=tiling_config is not None and (
+                        tiling_config.spatial_config is not None or tiling_config.temporal_config is not None),
+                )
+                print(f"[LTX25_MSR_VAE_CHUNK] requested={chunk_request} selected={chunk_frames} reason={chunk_reason} free={free_bytes} reclaimable={reclaimable}", flush=True)
+                torch.cuda.synchronize(self.device)
+                encode_start = time.monotonic()
             with control_video_encoding():
                 initial_video_latent = vae_encode_video(
-                    pixels, video_encoder, tiling_config, device=self.device, dtype=dtype
+                    pixels, video_encoder, tiling_config, device=self.device, dtype=dtype,
+                    encode_chunk_frames=chunk_frames
                 ).to(device=self.device, dtype=dtype)
+            if chunk_request != "4":
+                torch.cuda.synchronize(self.device)
+                print(f"[LTX25_MSR_VAE_CHUNK] completed chunk_frames={chunk_frames} seconds={time.monotonic()-encode_start:.3f}", flush=True)
             del pixels
             stage_1_sigmas = torch.tensor([0.725, 0.421875, 0.0], dtype=torch.float32, device=self.device)
             print("[LTX25_MSR_REGEN] initial video latent", tuple(initial_video_latent.shape),

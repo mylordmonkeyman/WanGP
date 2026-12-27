@@ -867,7 +867,15 @@ class DistilledPipeline:
             print("[LTX25_MSR_REGEN] initial video latent", tuple(initial_video_latent.shape),
                   f"sigmas={list(msr_sigmas)}, Euler ancestral, first-frame anchor", flush=True)
         pass_no = stage_1_pass_no
-        if loras_slists is not None:
+        stage_test = os.environ.get("WAN2GP_LTX25_MSR_STAGE2_TEST")
+        if stage_test:
+            from shared.utils.ltx25_msr_stage2 import audit_stage
+            stage_1_steps = len(stage_1_sigmas) - 1
+            audit_stage(stage_test, loras_slists, 1, stage_1_steps,
+                        lambda: update_loras_slists(transformer, loras_slists, stage_1_steps,
+                                                   phase_switch_step=stage_1_steps, phase_switch_step2=stage_1_steps)
+                        if loras_slists is not None else None)
+        elif loras_slists is not None:
             stage_1_steps = len(stage_1_sigmas) - 1
             update_loras_slists(
                 transformer,
@@ -1079,7 +1087,15 @@ class DistilledPipeline:
         pass_no = 2
         stage_2_ref_context = stage_2_ref_adaln = None
         stage_2_ref_conditionings = []
-        if loras_slists is not None:
+        stage_test = os.environ.get("WAN2GP_LTX25_MSR_STAGE2_TEST")
+        if stage_test:
+            from shared.utils.ltx25_msr_stage2 import audit_stage
+            stage_2_steps = len(stage_2_sigmas) - 1
+            audit_stage(stage_test, loras_slists, 2, stage_2_steps,
+                        lambda: update_loras_slists(transformer, loras_slists, stage_2_steps,
+                                                   phase_switch_step=0, phase_switch_step2=stage_2_steps)
+                        if loras_slists is not None else None)
+        elif loras_slists is not None:
             stage_2_steps = len(stage_2_sigmas) - 1
             update_loras_slists(
                 transformer,

@@ -658,7 +658,10 @@ class DistilledPipeline:
         return_joyai_memory = bool(joyai_echo.get("return_latents"))
         stage_test = os.environ.get("WAN2GP_LTX25_MSR_STAGE2_TEST")
         native_msr = stage_test == "latent"
-        if native_msr and (
+        dfr = stage_test in ("dfr", "dfr-nad")
+        if dfr:
+            from shared.utils.ltx25_msr_stage2 import DFR_POSITIONS
+        if (native_msr or dfr) and (
             skip_stage_2 or not ltx2_22B_class or not use_ancestral_sampler
             or (width, height, num_frames, float(frame_rate)) != (832, 448, 121, 24.0)
             or images or guiding_images or images_stage2 or guiding_images_stage2
@@ -670,7 +673,7 @@ class DistilledPipeline:
             or editanything_ref_images or self_refiner_setting or float(NAG_scale) != 1.0
             or any(v is not None and len(v) > 0 for v in (custom_sigmas or []))
         ):
-            raise ValueError("Native MSR Stage 3 currently supports only unmodified 121-frame 832x448/24fps LTX 2.5 distilled T2V with audio")
+            raise ValueError("Native MSR/DFR qualification supports only unmodified 121-frame 832x448/24fps LTX 2.5 distilled T2V with audio")
         assert_resolution(height=height, width=width, is_two_stage=not skip_stage_2)
         alt_guidance_scale = 1.0
         negative_prompt = negative_prompt or DEFAULT_NEGATIVE_PROMPT
@@ -823,6 +826,14 @@ class DistilledPipeline:
         video_encoder = self._get_model("video_encoder")
         transformer = _TransformerBenchWrapper(self._get_model("transformer"), enabled=bench_transformer)
         bind_interrupt_check(transformer, interrupt_check)
+        if dfr:
+            from ..ltx_core.conditioning import VideoGeneratedKeyframeSlots, VideoConditionByReferenceLatent
+            from ..ltx_core.model.video_vae.keyframes import DecodeKeyframes
+            if not getattr(transformer.velocity_model, "use_keyframes_abs_pos_embedding", False):
+                raise ValueError("DFR requires a transformer with learned keyframe embeddings")
+            decoder_is_nad = bool(getattr(self._get_model("video_decoder"), "is_diffusion_decoder", False))
+            if decoder_is_nad != (stage_test == "dfr-nad"):
+                raise ValueError("DFR decoder selection did not match requested qualification case")
         stage_1_ref_conditionings, stage_1_ref_context, stage_1_ref_adaln = build_editanything_reference_conditioning(
             transformer,
             editanything_ref_images,
@@ -994,6 +1005,10 @@ class DistilledPipeline:
                 continuous_conditioning_and_guide=continuous_conditioning_and_guide,
             )
         stage_1_conditionings += memory_video_conditionings
+        if dfr:
+            # 121 frames resolve to five 24-frame DFR segments, no canvas padding.
+            stage_1_conditionings.append(VideoGeneratedKeyframeSlots(list(DFR_POSITIONS)))
+            print(f"[LTX25_DFR] stage=1 positions={list(DFR_POSITIONS)}", flush=True)
         stage_1_audio_conditionings = list(audio_conditionings or []) + memory_audio_conditionings
 
         mask_context = prepare_mask_injection(
@@ -1085,7 +1100,19 @@ class DistilledPipeline:
                 return decoded_video, decoded_audio, latent_slice
             return decoded_video, decoded_audio
 
-        stepper = EulerAncestralDiffusionStep() if layout_to_render else EulerDiffusionStep()
+        stepper = EulerAncestralDiffusionStep() if layout_to_render or dfr else EulerDiffusionStep()
+        if dfr:
+            ancestral_noise_generator = torch.Generator(device=self.device).manual_seed((int(seed) + 20000) % (2**63))
+            dfr_reference = video_state.latent[:1].detach().clone()
+            dfr_stage1_audio = audio_state.latent.detach().clone()
+            dfr_planes = video_state.generated_keyframes
+            if (tuple(dfr_reference.shape) != (1,128,16,7,13) or dfr_planes is None
+                    or tuple(dfr_planes.shape) != (1,128,5,7,13)
+                    or video_state.generated_keyframe_layout is None
+                    or tuple(video_state.generated_keyframe_layout.pixel_frame_indices) != DFR_POSITIONS
+                    or not torch.isfinite(dfr_planes).all().item()):
+                raise RuntimeError("DFR Stage 1 did not produce the expected five finite keyframe planes")
+            print("[LTX25_DFR] stage=1 planes=5 verified", flush=True)
         stage_2_sigma_values = DISTILLED_8_STEPS_STAGE_2_SIGMA_VALUES if not layout_to_render and LTX23_USE_DISTILLED_8_STEPS_STAGE_2_SIGMAS and ltx2_22B_class else STAGE_2_DISTILLED_SIGMA_VALUES
         stage_2_sigmas = torch.Tensor(stage_2_sigma_values).to(self.device)
         if custom_sigmas and len(custom_sigmas) > 1 and custom_sigmas[1] is not None:
@@ -1095,6 +1122,14 @@ class DistilledPipeline:
             video_encoder=video_encoder,
             upsampler=self._get_model("spatial_upsampler"),
         )
+        if dfr:
+            dfr_upscaled_planes = upsample_video(
+                latent=dfr_planes, video_encoder=video_encoder,
+                upsampler=self._get_model("spatial_upsampler"),
+            )
+            del dfr_planes
+            if tuple(dfr_upscaled_planes.shape) != (1,128,5,14,26):
+                raise RuntimeError("Unexpected DFR upscaled keyframe geometry")
 
         torch.cuda.synchronize()
         cleanup_memory(force_gc=False)
@@ -1165,7 +1200,7 @@ class DistilledPipeline:
                 self_refiner_handler=self_refiner_handler_stage2,
                 self_refiner_handler_audio=self_refiner_handler_audio_stage2,
                 self_refiner_generator=generator,
-                ancestral_noise_generator=ancestral_noise_generator if layout_to_render else None,
+                ancestral_noise_generator=ancestral_noise_generator if layout_to_render or dfr else None,
             )
 
         stage_2_output_shape = VideoPixelShape(
@@ -1239,6 +1274,16 @@ class DistilledPipeline:
                 continuous_conditioning_and_guide=continuous_conditioning_and_guide,
             )
         stage_2_conditionings += stage_2_memory_video_conditionings
+        if dfr:
+            # This WanGP version requires generated slots LAST to preserve
+            # their recorded token range; append the unchanged half-res IC guide first.
+            stage_2_conditionings.append(VideoConditionByReferenceLatent(
+                latent=dfr_reference, strength=1.0, downscale_factor=2,
+            ))
+            stage_2_conditionings.append(VideoGeneratedKeyframeSlots(
+                list(DFR_POSITIONS), initial_keyframes=dfr_upscaled_planes,
+            ))
+            print("[LTX25_DFR] stage=2 reference=half-res downscale=2 seeded_planes=5 sampler=ancestral", flush=True)
         mask_context = prepare_mask_injection(
             masking_source=masking_source,
             masking_strength=masking_strength,
@@ -1287,6 +1332,21 @@ class DistilledPipeline:
             return None, None
         if interrupt_check is not None and interrupt_check():
             return None, None
+
+        dfr_decode_keyframes = None
+        if dfr:
+            dfr_final_planes = video_state.generated_keyframes
+            if (dfr_final_planes is None or tuple(dfr_final_planes.shape) != (1,128,5,14,26)
+                    or video_state.generated_keyframe_layout is None
+                    or tuple(video_state.generated_keyframe_layout.pixel_frame_indices) != DFR_POSITIONS
+                    or not torch.isfinite(dfr_final_planes).all().item()):
+                raise RuntimeError("DFR Stage 2 did not produce the expected five finite keyframe planes")
+            if decoder_is_nad:
+                dfr_decode_keyframes = DecodeKeyframes(dfr_final_planes, DFR_POSITIONS)
+            # Official DFR ships Stage 1 audio, not the Stage 2 re-noised audio.
+            audio_state = replace(audio_state, latent=dfr_stage1_audio)
+            print(f"[LTX25_DFR] stage=2 planes=5 verified decode={'nad-keyframes' if decoder_is_nad else 'standard'} audio=stage1", flush=True)
+            del dfr_reference, dfr_upscaled_planes, dfr_final_planes, dfr_stage1_audio
 
         # Candidate 2: operate on the full-resolution final latent in this same
         # model instance. No temporal holds, intermediate video or VAE round trip.
@@ -1401,6 +1461,7 @@ class DistilledPipeline:
                 hdr_transform=hdr_transform,
                 output_dtype=torch.float16 if hdr_transform is not None else None,
                 generator=generator,
+                keyframes=dfr_decode_keyframes,
             )
             if vae_audit is not None and decoded_video is not None:
                 try:

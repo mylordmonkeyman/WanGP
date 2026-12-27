@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 from shared.utils.loras_mutipliers import parse_loras_multipliers
-from shared.utils.ltx25_msr_stage2 import CASES,LORA,LATENT_SIGMAS,DFR_CASES,DFR_LORA,DFR_POSITIONS,audit_stage,validate_loaded,verify_stage,phase_switch
+from shared.utils.ltx25_msr_stage2 import CASES,LORA,LATENT_SIGMAS,DFR_CASES,DFR_LORA,DFR_POSITIONS,audit_stage,validate_loaded,verify_stage,phase_switch,dfr_stage2_positions,dfr_stage2_sigmas,stage2_steps
 from scripts.ltx25_msr_stage2_compare import settings_for,verify_log
 
 
@@ -67,7 +67,7 @@ class Stage2Test(unittest.TestCase):
             self.assertFalse(error)
             self.assertEqual(first,[0.])
             self.assertEqual(verify_stage(mode,slists,1,8),[0.]*8)
-            self.assertEqual(verify_stage(mode,slists,2,3),[0.5]*3)
+            self.assertEqual(verify_stage(mode,slists,2,stage2_steps(mode)),[0.5]*stage2_steps(mode))
             validate_loaded(mode,[DFR_LORA],1)
             with self.assertRaises(ValueError):
                 validate_loaded(mode,[LORA],1)
@@ -77,24 +77,49 @@ class Stage2Test(unittest.TestCase):
     def test_dfr_log_requires_both_keyframe_stages_and_requested_decoder(self):
         for mode in DFR_CASES:
             decoder = "nad-keyframes" if mode=="dfr-nad" else "standard"
-            log="\n".join([
+            positions = dfr_stage2_positions(mode)
+            count = len(positions)
+            steps = stage2_steps(mode)
+            sigmas = dfr_stage2_sigmas(mode, [0.85, 0.725, 0.4219, 0.0])
+            fast_markers = [] if mode in ("dfr", "dfr-nad") else [
+                f"[LTX25_DFR_FAST] stage=2 positions={list(positions)} steps={steps} sigmas={sigmas}"]
+            log="\n".join(fast_markers + [
                 f"[LTX25_MSR_STAGE2_TEST] case={mode} stage=1 schedule={str([0.]*8)}",
-                f"[LTX25_MSR_STAGE2_TEST] case={mode} stage=2 schedule=[0.5, 0.5, 0.5]",
+                f"[LTX25_MSR_STAGE2_TEST] case={mode} stage=2 schedule={[0.5]*steps}",
                 f"[LTX25_DFR] stage=1 positions={list(DFR_POSITIONS)}",
                 "[LTX25_DFR] stage=1 planes=5 verified",
-                "[LTX25_DFR] stage=2 reference=half-res downscale=2 seeded_planes=5 sampler=ancestral",
-                f"[LTX25_DFR] stage=2 planes=5 verified decode={decoder} audio=stage1",
+                f"[LTX25_DFR] stage=2 reference=half-res downscale=2 seeded_planes={count} sampler=ancestral",
+                f"[LTX25_DFR] stage=2 planes={count} verified decode={decoder} audio=stage1",
                 "[WAN2GP][LTX2][bench] transformer pass1: 30.000s (8 calls)",
-                "[WAN2GP][LTX2][bench] transformer pass2: 20.000s (3 calls)",
+                f"[WAN2GP][LTX2][bench] transformer pass2: 20.000s ({steps} calls)",
                 "Queue completed: 1/1 tasks"
             ])
             self.assertEqual(verify_log(log,mode)["stage2_transformer_seconds"],20.)
             with self.assertRaises(RuntimeError):
-                verify_log(log.replace("seeded_planes=5","seeded_planes=0"),mode)
+                verify_log(log.replace(f"seeded_planes={count}","seeded_planes=0"),mode)
             with self.assertRaises(RuntimeError):
                 verify_log(log.replace(f"decode={decoder}","decode=unknown"),mode)
             with self.assertRaises(RuntimeError):
-                verify_log(log.replace("(3 calls)","(4 calls)"),mode)
+                verify_log(log.replace(f"({steps} calls)","(4 calls)"),mode)
+
+
+    def test_fast_variants(self):
+        source = [0.85, 0.725, 0.4219, 0.0]
+        for mode, steps, positions in (
+            ("dfr", 3, DFR_POSITIONS),
+            ("dfr-nad", 3, DFR_POSITIONS),
+            ("dfr-2step", 2, DFR_POSITIONS),
+            ("dfr-sparse", 3, (24, 72, 120)),
+            ("dfr-fast", 2, (24, 72, 120)),
+        ):
+            self.assertEqual(stage2_steps(mode), steps)
+            self.assertEqual(dfr_stage2_positions(mode), positions)
+            self.assertEqual(dfr_stage2_sigmas(mode, source),
+                             source if steps == 3 else [source[0], source[2], 0.0])
+            self.assertEqual(source, [0.85, 0.725, 0.4219, 0.0])
+        for bad in ([1, .5, 0], [1, .3, .5, 0], [1, .5, .3, .1]):
+            with self.assertRaises(ValueError):
+                dfr_stage2_sigmas("dfr-fast", bad)
 
     def test_control(self):
         opts=settings_for(self.base(),"control")

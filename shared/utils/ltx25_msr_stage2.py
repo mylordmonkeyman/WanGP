@@ -6,10 +6,29 @@ from shared.utils.loras_mutipliers import expand_slist
 MODE_ENV = "WAN2GP_LTX25_MSR_STAGE2_TEST"
 LORA = "LTX-2.5-Licon-MSR-V1_bf16.safetensors"
 DFR_LORA = "ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors"
-DFR_CASES = ("dfr", "dfr-nad")
+DFR_CASES = ("dfr", "dfr-nad", "dfr-2step", "dfr-sparse", "dfr-fast")
 DFR_POSITIONS = (24, 48, 72, 96, 120)
 CASES = {"control": "", "all": "0;1", "late": "0;0,1,1", "latent": "0;1",
-         "dfr": "0;0.5", "dfr-nad": "0;0.5"}
+         **{mode: "0;0.5" for mode in DFR_CASES}}
+
+
+def dfr_stage2_positions(mode):
+    if mode not in DFR_CASES:
+        raise ValueError("Not a DFR case")
+    return (24, 72, 120) if mode in ("dfr-sparse", "dfr-fast") else DFR_POSITIONS
+
+
+def stage2_steps(mode):
+    return 2 if mode in ("dfr-2step", "dfr-fast") else 3
+
+
+def dfr_stage2_sigmas(mode, sigmas):
+    """Keep the first and final nonzero noise levels; optionally omit the middle evaluation."""
+    values = list(sigmas)
+    if (mode not in DFR_CASES or len(values) != 4 or values[-1] != 0
+            or not all(a > b for a, b in zip(values, values[1:]))):
+        raise ValueError("Expected the original descending three-step DFR schedule ending in zero")
+    return [values[0], values[2], values[3]] if stage2_steps(mode) == 2 else values
 
 
 def adapter_for(mode):
@@ -18,7 +37,7 @@ LATENT_SIGMAS = (0.725, 0.421875, 0.0)
 
 
 def phase_switch(mode, phase, steps):
-    expected_steps = {1: 8, 2: 3, 3: len(LATENT_SIGMAS)-1}
+    expected_steps = {1: 8, 2: stage2_steps(mode), 3: len(LATENT_SIGMAS)-1}
     if (mode not in CASES or phase not in expected_steps
             or steps != expected_steps[phase] or (phase == 3 and mode != "latent")):
         raise ValueError("Unsupported MSR qualification stage or step count")

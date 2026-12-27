@@ -658,9 +658,12 @@ class DistilledPipeline:
         return_joyai_memory = bool(joyai_echo.get("return_latents"))
         stage_test = os.environ.get("WAN2GP_LTX25_MSR_STAGE2_TEST")
         native_msr = stage_test == "latent"
-        dfr = stage_test in ("dfr", "dfr-nad")
+        from shared.utils.ltx25_msr_stage2 import DFR_CASES
+        dfr = stage_test in DFR_CASES
         if dfr:
-            from shared.utils.ltx25_msr_stage2 import DFR_POSITIONS
+            from shared.utils.ltx25_msr_stage2 import DFR_POSITIONS, dfr_stage2_positions, dfr_stage2_sigmas
+            dfr_positions2 = dfr_stage2_positions(stage_test)
+            dfr_count2 = len(dfr_positions2)
         if (native_msr or dfr) and (
             skip_stage_2 or not ltx2_22B_class or not use_ancestral_sampler
             or (width, height, num_frames, float(frame_rate)) != (832, 448, 121, 24.0)
@@ -1114,6 +1117,10 @@ class DistilledPipeline:
                 raise RuntimeError("DFR Stage 1 did not produce the expected five finite keyframe planes")
             print("[LTX25_DFR] stage=1 planes=5 verified", flush=True)
         stage_2_sigma_values = DISTILLED_8_STEPS_STAGE_2_SIGMA_VALUES if not layout_to_render and LTX23_USE_DISTILLED_8_STEPS_STAGE_2_SIGMAS and ltx2_22B_class else STAGE_2_DISTILLED_SIGMA_VALUES
+        if dfr:
+            stage_2_sigma_values = dfr_stage2_sigmas(stage_test, stage_2_sigma_values)
+            if stage_test not in ("dfr", "dfr-nad"):
+                print(f"[LTX25_DFR_FAST] stage=2 positions={list(dfr_positions2)} steps={len(stage_2_sigma_values)-1} sigmas={stage_2_sigma_values}", flush=True)
         stage_2_sigmas = torch.Tensor(stage_2_sigma_values).to(self.device)
         if custom_sigmas and len(custom_sigmas) > 1 and custom_sigmas[1] is not None:
             stage_2_sigmas = torch.tensor([*custom_sigmas[1], 0.0], dtype=torch.float32, device=self.device)
@@ -1123,12 +1130,16 @@ class DistilledPipeline:
             upsampler=self._get_model("spatial_upsampler"),
         )
         if dfr:
+            if dfr_positions2 != DFR_POSITIONS:
+                # Thin only the high-resolution slots, preserving the full
+                # Stage 1 reference and its original generated audio.
+                dfr_planes = dfr_planes[:, :, [DFR_POSITIONS.index(t) for t in dfr_positions2]].contiguous()
             dfr_upscaled_planes = upsample_video(
                 latent=dfr_planes, video_encoder=video_encoder,
                 upsampler=self._get_model("spatial_upsampler"),
             )
             del dfr_planes
-            if tuple(dfr_upscaled_planes.shape) != (1,128,5,14,26):
+            if tuple(dfr_upscaled_planes.shape) != (1,128,dfr_count2,14,26):
                 raise RuntimeError("Unexpected DFR upscaled keyframe geometry")
 
         torch.cuda.synchronize()
@@ -1281,9 +1292,9 @@ class DistilledPipeline:
                 latent=dfr_reference, strength=1.0, downscale_factor=2,
             ))
             stage_2_conditionings.append(VideoGeneratedKeyframeSlots(
-                list(DFR_POSITIONS), initial_keyframes=dfr_upscaled_planes,
+                list(dfr_positions2), initial_keyframes=dfr_upscaled_planes,
             ))
-            print("[LTX25_DFR] stage=2 reference=half-res downscale=2 seeded_planes=5 sampler=ancestral", flush=True)
+            print(f"[LTX25_DFR] stage=2 reference=half-res downscale=2 seeded_planes={dfr_count2} sampler=ancestral", flush=True)
         mask_context = prepare_mask_injection(
             masking_source=masking_source,
             masking_strength=masking_strength,
@@ -1336,16 +1347,16 @@ class DistilledPipeline:
         dfr_decode_keyframes = None
         if dfr:
             dfr_final_planes = video_state.generated_keyframes
-            if (dfr_final_planes is None or tuple(dfr_final_planes.shape) != (1,128,5,14,26)
+            if (dfr_final_planes is None or tuple(dfr_final_planes.shape) != (1,128,dfr_count2,14,26)
                     or video_state.generated_keyframe_layout is None
-                    or tuple(video_state.generated_keyframe_layout.pixel_frame_indices) != DFR_POSITIONS
+                    or tuple(video_state.generated_keyframe_layout.pixel_frame_indices) != dfr_positions2
                     or not torch.isfinite(dfr_final_planes).all().item()):
-                raise RuntimeError("DFR Stage 2 did not produce the expected five finite keyframe planes")
+                raise RuntimeError(f"DFR Stage 2 did not produce the expected {dfr_count2} finite keyframe planes")
             if decoder_is_nad:
-                dfr_decode_keyframes = DecodeKeyframes(dfr_final_planes, DFR_POSITIONS)
+                dfr_decode_keyframes = DecodeKeyframes(dfr_final_planes, dfr_positions2)
             # Official DFR ships Stage 1 audio, not the Stage 2 re-noised audio.
             audio_state = replace(audio_state, latent=dfr_stage1_audio)
-            print(f"[LTX25_DFR] stage=2 planes=5 verified decode={'nad-keyframes' if decoder_is_nad else 'standard'} audio=stage1", flush=True)
+            print(f"[LTX25_DFR] stage=2 planes={dfr_count2} verified decode={'nad-keyframes' if decoder_is_nad else 'standard'} audio=stage1", flush=True)
             del dfr_reference, dfr_upscaled_planes, dfr_final_planes, dfr_stage1_audio
 
         # Candidate 2: operate on the full-resolution final latent in this same

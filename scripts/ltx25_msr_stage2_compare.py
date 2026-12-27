@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from shared.utils.ltx25_msr_stage2 import CASES, LORA, MODE_ENV, LATENT_SIGMAS, DFR_CASES, DFR_LORA, DFR_POSITIONS, adapter_for
+from shared.utils.ltx25_msr_stage2 import CASES, LORA, MODE_ENV, LATENT_SIGMAS, DFR_CASES, DFR_LORA, DFR_POSITIONS, adapter_for, dfr_stage2_positions, stage2_steps
 from scripts import ltx25_motion_desmear as video
 
 MODEL = "ltx2_25_22B_distilled"
@@ -39,7 +39,7 @@ def settings_for(base, mode):
 
 def verify_log(log,mode):
     expected1="[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]"
-    expected2={"control":"[0.0, 0.0, 0.0]","all":"[1.0, 1.0, 1.0]","late":"[0.0, 1.0, 1.0]","latent":"[0.0, 0.0, 0.0]","dfr":"[0.5, 0.5, 0.5]","dfr-nad":"[0.5, 0.5, 0.5]"}[mode]
+    expected2=str([0.5]*stage2_steps(mode)) if mode in DFR_CASES else {"control":"[0.0, 0.0, 0.0]","all":"[1.0, 1.0, 1.0]","late":"[0.0, 1.0, 1.0]","latent":"[0.0, 0.0, 0.0]"}[mode]
     stages = [(1,expected1),(2,expected2)]
     if mode == "latent":
         stages.append((3, str([1.0]*(len(LATENT_SIGMAS)-1))))
@@ -50,10 +50,20 @@ def verify_log(log,mode):
         raise RuntimeError("Unexpected native Stage 3 in a Stage 2/control run")
     if mode in DFR_CASES:
         decoder = "nad-keyframes" if mode == "dfr-nad" else "standard"
+        positions2 = dfr_stage2_positions(mode)
+        count2 = len(positions2)
+        if mode not in ("dfr", "dfr-nad"):
+            marker = f"[LTX25_DFR_FAST] stage=2 positions={list(positions2)} steps={stage2_steps(mode)} sigmas="
+            if log.count(marker) != 1:
+                raise RuntimeError("DFR fast schedule not verified")
+            sigmas = json.loads(log.split(marker, 1)[1].splitlines()[0])
+            if (len(sigmas) != stage2_steps(mode)+1 or sigmas[-1] != 0
+                    or not all(a > b for a,b in zip(sigmas,sigmas[1:]))):
+                raise RuntimeError("DFR fast sigma geometry invalid")
         for marker in (f"[LTX25_DFR] stage=1 positions={list(DFR_POSITIONS)}",
                        "[LTX25_DFR] stage=1 planes=5 verified",
-                       "[LTX25_DFR] stage=2 reference=half-res downscale=2 seeded_planes=5 sampler=ancestral",
-                       f"[LTX25_DFR] stage=2 planes=5 verified decode={decoder} audio=stage1"):
+                       f"[LTX25_DFR] stage=2 reference=half-res downscale=2 seeded_planes={count2} sampler=ancestral",
+                       f"[LTX25_DFR] stage=2 planes={count2} verified decode={decoder} audio=stage1"):
             if log.count(marker) != 1:
                 raise RuntimeError(f"DFR marker not verified: {marker}")
     elif "[LTX25_DFR]" in log:
@@ -64,7 +74,7 @@ def verify_log(log,mode):
     if "Queue completed: 1/1 tasks" not in log or "[ERROR]" in log:
         raise RuntimeError(f"{mode}: generation failed")
     counts = re.findall(r"transformer pass([123]): ([0-9.]+)s \((\d+) calls\)",log)
-    expected_counts = [("1","8"),("2","3")]
+    expected_counts = [("1","8"),("2",str(stage2_steps(mode)))]
     if mode == "latent":
         expected_counts.append(("3", str(len(LATENT_SIGMAS)-1)))
     if [(stage,n) for stage,_,n in counts] != expected_counts:

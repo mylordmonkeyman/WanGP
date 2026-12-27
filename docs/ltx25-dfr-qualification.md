@@ -55,3 +55,45 @@ control already measures the same prompt and seed. The runner checks exact
 8+3 transformer calls, correct LoRA schedules, both five-plane results,
 decoder selection, final audio presence, video shape and decodability.
 No GPU test has been run in the development workspace.
+
+## Faster Stage 2 candidates (standard VAE)
+
+The initial V100 benchmark measured 199.58 s cold wall clock (39.745 s
+Stage 1 and 97.874 s Stage 2 transformer), vs 115.92 s cold control
+(34.118 s / 20.738 s). The new cases retain the same five Stage 1 slots,
+full clean half-resolution video reference, original audio, IC-LoRA 0.5,
+ancestral sampler and normal SM70 dispatch:
+
+| Case | Stage 1 slots | Stage 2 slots | Stage 2 evaluations |
+|---|---:|---:|---:|
+| dfr | 5 | 5 | 3 |
+| dfr-2step | 5 | 5 | 2 |
+| dfr-sparse | 5 | 3 | 3 |
+| dfr-fast | 5 | 3 | 2 |
+
+Two-step mode preserves the first and last nonzero sigmas and zero endpoint,
+omitting the intermediate evaluation (current schedule 0.85, 0.725,
+0.4219, 0 becomes 0.85, 0.4219, 0). This is experimental, not a
+separately trained two-step schedule. Sparse mode selects slots at pixel
+frames 24, 72, 120 only **after** Stage 1, rather than changing Stage 1's
+random sequence or base composition. In Stage 2 it removes two 14x26
+latent planes (728 video tokens with unit latent patches); it does not
+truncate the IC reference. The usual decoder is unchanged, as are
+dfr and dfr-nad. The full-resolution slot count and call count are checked
+from generation logs. Quality equivalence is not guaranteed, especially
+between the retained keyframes.
+
+Recommended first comparison (reuse the already measured dfr.mp4):
+
+```bash
+JOB="$RUN/head2head/market/dfr-fast-$(date +%Y%m%d-%H%M%S)"
+python -m scripts.ltx25_msr_stage2_compare \
+  --settings "$RUN/head2head-ltx25-market.json" \
+  --config "$RUN/config" --output-dir "$JOB" --gpu-uuid "$GPU" \
+  --cases dfr-2step dfr-fast --execute
+```
+
+Optionally run dfr-sparse alone in a fresh directory to isolate the effect
+of slot thinning, or dfr for a repeat baseline. Compare face quality,
+temporal consistency, motion, background details, and wall time. This
+change does not claim any measured speedup before a V100 run.

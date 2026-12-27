@@ -6,6 +6,7 @@ the denoising algorithm. CLI only; no UI or global defaults changed.
 """
 import json
 import os
+import shutil
 from pathlib import Path
 import time
 import weakref
@@ -50,15 +51,26 @@ def prepare_followup(job, source, settings):
     request = os.environ.get("WAN2GP_LTX25_MSR_ROI")
     if request:
         from shared.utils.ltx25_msr_roi import select_box, crop_frames
-        box, reason = select_box(request, frames, info["width"], info["height"])
+        decision = None
+        if request in ("auto", "auto-skip"):
+            from shared.utils.ltx25_msr_faces import scan_faces
+            decision = scan_faces(frames, info["width"], info["height"],
+                                  settings.get("prompt", ""), allow_skip=request=="auto-skip")
+            box, reason = decision["box"], decision["reason"]
+        else:
+            box, reason = select_box(request, frames, info["width"], info["height"])
         if box is not None:
             frames = crop_frames(frames, info["width"], info["height"], box)
             render_info = dict(info, width=box[2], height=box[3])
         roi = dict(request=request, box=box, reason=reason, render_info=render_info,
                    area_fraction=render_info["width"]*render_info["height"]/(info["width"]*info["height"]),
                    feather=64)
+        if decision:
+            roi["face_decision"] = decision
         full.write_json(job / "roi.json", roi)
         print("[LTX25_MSR_ROI]", json.dumps(roi), flush=True)
+        if decision and decision["route"] == "skip":
+            return info, [], [], []
     windows = plan_windows(info["frames"])
     mixed_steps = os.environ.get("WAN2GP_LTX25_MSR_ADAPTIVE_STEPS") == "1"
     if mixed_steps:
@@ -165,7 +177,7 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
             not direct or os.environ.get("WAN2GP_LTX25_MSR_ADAPTIVE_STEPS") == "1"):
         raise ValueError("MSR ROI requires direct window capture and the two-step schedule")
     request = os.environ.get("WAN2GP_LTX25_MSR_ROI")
-    if request and request != "auto":
+    if request and request not in ("auto", "auto-skip"):
         from shared.utils.ltx25_msr_roi import select_box
         width, height = (int(v)//64*64 for v in settings["resolution"].split("x"))
         select_box(request, None, width, height)
@@ -184,11 +196,24 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
     loaded = weakref.ref(get_model())
     t1 = time.monotonic()
     info, windows, paths, counts = prepare_followup(job, source, settings)
+    roi = json.loads((job / "roi.json").read_text()) if (job / "roi.json").is_file() else None
+    if roi and roi.get("face_decision", {}).get("route") == "skip":
+        t2 = time.monotonic()
+        result = job / "msr-adaptive-chained.mp4"
+        shutil.copyfile(source, result)
+        metrics = dict(source_info=info, windows=[], expanded_frames=[],
+                       source_wall_seconds=t1-t0, preparation_wall_seconds=t2-t1,
+                       msr_queue_wall_seconds=0.0, recovery_wall_seconds=time.monotonic()-t2,
+                       total_wall_seconds=time.monotonic()-t0, checkpoint_instance_reused=False,
+                       direct_windows=False, window_capture_wall_seconds=None,
+                       msr_skipped=True, roi=roi)
+        full.write_json(job / "benchmark.json", metrics)
+        print("[LTX25_MSR_SKIP]", json.dumps(metrics), flush=True)
+        return True
     followup, error = parse_settings(str(job / "queue.json"), state)
     if error or len(followup or []) != len(paths):
         raise RuntimeError(f"MSR follow-up validation failed: {error}")
     t2 = time.monotonic()
-    roi = json.loads((job / "roi.json").read_text()) if (job / "roi.json").is_file() else None
     render_info = roi["render_info"] if roi else info
     sink = DirectWindowSink(paths, render_info) if direct else None
     if sink is not None:
@@ -227,6 +252,7 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
                    direct_windows=direct, window_capture_wall_seconds=sink.seconds if direct else None)
     if roi:
         metrics["roi"] = roi
+        metrics["msr_skipped"] = False
     if os.environ.get("WAN2GP_LTX25_MSR_ADAPTIVE_STEPS") == "1":
         metrics["msr_steps"] = [json.loads((path / "manifest.json").read_text())["msr_steps"] for path in paths]
         metrics["msr_steps_policy"] = "relative_mean_motion_v1"

@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from shared.utils.ltx25_msr_queue import file_anchor_digest, normalized_anchor_digest, resolve_source
+from shared.utils.ltx25_msr_queue import file_anchor_digest, normalized_anchor_digest, resolve_source, load_raw_msr_frames
 
 
 class MSRQueueRoutingTests(unittest.TestCase):
@@ -46,6 +46,30 @@ class MSRQueueRoutingTests(unittest.TestCase):
             manifest.write_text(json.dumps(dict(version=1, anchors=entries)))
             with self.assertRaises((ValueError, FileNotFoundError)):
                 resolve_source(manifest, inputs[0][0])
+
+
+    def test_exact_raw_expansion_and_geometry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source-rgb.npy"
+            rgb = np.random.default_rng(5).integers(0, 256, (5, 32, 64, 3), dtype=np.uint8)
+            np.save(path, rgb, allow_pickle=False)
+            holds = [2, 2, 2, 2, 1]
+            manifest = path.parent / "manifest.json"
+            info = dict(width=64, height=32, frames=5, fps="24")
+            data = dict(source_info=info, holds=holds, expanded_frames=9, mode="msr_full_raw")
+            manifest.write_text(json.dumps(data))
+            np.testing.assert_array_equal(load_raw_msr_frames(path, 64, 32, 9, 24.0),
+                                          np.repeat(rgb, holds, axis=0))
+            route = path.parent / "anchor-manifest.json"
+            route.write_text(json.dumps(dict(version=1, anchors={
+                normalized_anchor_digest(rgb[0].transpose(2,0,1)): path.name})))
+            self.assertEqual(resolve_source(route, rgb[0].transpose(2,0,1))[0], str(path))
+            with self.assertRaises(ValueError):
+                load_raw_msr_frames(path, 64, 32, 9, 25.0)
+            data["holds"] = [1, 2, 2, 2, 1]
+            manifest.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                load_raw_msr_frames(path, 64, 32, 9, 24.0)
 
 
 if __name__ == "__main__":

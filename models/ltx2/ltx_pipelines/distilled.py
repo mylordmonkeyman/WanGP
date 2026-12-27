@@ -656,6 +656,21 @@ class DistilledPipeline:
     ) -> tuple[Iterator[torch.Tensor], torch.Tensor]:
         joyai_echo = self._joyai_echo or {}
         return_joyai_memory = bool(joyai_echo.get("return_latents"))
+        stage_test = os.environ.get("WAN2GP_LTX25_MSR_STAGE2_TEST")
+        native_msr = stage_test == "latent"
+        if native_msr and (
+            skip_stage_2 or not ltx2_22B_class or not use_ancestral_sampler
+            or (width, height, num_frames, float(frame_rate)) != (832, 448, 121, 24.0)
+            or images or guiding_images or images_stage2 or guiding_images_stage2
+            or video_conditioning or video_conditioning_stage2
+            or latent_conditioning_stage2 is not None or audio_conditionings or audio_conditionings_stage2
+            or audio_identity_guidance_scale or skip_audio or hdr_transform or layout_to_render
+            or frozen_video_conditioning is not None or frozen_output_video is not None
+            or msr_init_video or tiled_stage_2 or masking_source or joyai_echo
+            or editanything_ref_images or self_refiner_setting or float(NAG_scale) != 1.0
+            or any(v is not None and len(v) > 0 for v in (custom_sigmas or []))
+        ):
+            raise ValueError("Native MSR Stage 3 currently supports only unmodified 121-frame 832x448/24fps LTX 2.5 distilled T2V with audio")
         assert_resolution(height=height, width=width, is_two_stage=not skip_stage_2)
         alt_guidance_scale = 1.0
         negative_prompt = negative_prompt or DEFAULT_NEGATIVE_PROMPT
@@ -1089,11 +1104,12 @@ class DistilledPipeline:
         stage_2_ref_conditionings = []
         stage_test = os.environ.get("WAN2GP_LTX25_MSR_STAGE2_TEST")
         if stage_test:
-            from shared.utils.ltx25_msr_stage2 import audit_stage
+            from shared.utils.ltx25_msr_stage2 import audit_stage, phase_switch
             stage_2_steps = len(stage_2_sigmas) - 1
+            stage_2_switch = phase_switch(stage_test, 2, stage_2_steps)
             audit_stage(stage_test, loras_slists, 2, stage_2_steps,
                         lambda: update_loras_slists(transformer, loras_slists, stage_2_steps,
-                                                   phase_switch_step=0, phase_switch_step2=stage_2_steps)
+                                                   phase_switch_step=stage_2_switch, phase_switch_step2=stage_2_steps)
                         if loras_slists is not None else None)
         elif loras_slists is not None:
             stage_2_steps = len(stage_2_sigmas) - 1
@@ -1267,14 +1283,91 @@ class DistilledPipeline:
                 "[WAN2GP][LTX2][bench] transformer pass2: "
                 f"{stage2_transformer_ms / 1000.0:.3f}s ({stage2_transformer_calls} calls)"
             )
-            print(
-                "[WAN2GP][LTX2][bench] transformer total: "
-                f"{total_transformer_ms / 1000.0:.3f}s ({total_transformer_calls} calls)"
-            )
         if video_state is None or (not skip_audio and audio_state is None):
             return None, None
         if interrupt_check is not None and interrupt_check():
             return None, None
+
+        # Candidate 2: operate on the full-resolution final latent in this same
+        # model instance. No temporal holds, intermediate video or VAE round trip.
+        if native_msr:
+            from shared.utils.ltx25_msr_stage2 import LATENT_SIGMAS, audit_stage
+            # Both ordinary stages had zero MSR strength. Activate it for Stage 3 only.
+            stage_3_sigmas = torch.tensor(LATENT_SIGMAS, dtype=torch.float32, device=self.device)
+            stage_3_steps = len(LATENT_SIGMAS) - 1
+            audit_stage(stage_test, loras_slists, 3, stage_3_steps,
+                        lambda: update_loras_slists(transformer, loras_slists, stage_3_steps,
+                                                   phase_switch_step=0, phase_switch_step2=stage_3_steps))
+            # The first temporal latent is the causal first frame, not the first
+            # eight frames. Preserve it using the same latent-index conditioning
+            # implementation as ordinary image anchoring, without VAE re-encoding.
+            source_latent = video_state.latent
+            if tuple(source_latent.shape) != (1, 128, 16, 14, 26):
+                raise ValueError(f"Unexpected native MSR Stage 2 latent: {tuple(source_latent.shape)}")
+            anchor = source_latent[:, :, :1].clone()
+            anchor_conditionings = latent_conditionings_by_latent_sequence(anchor, strength=1.0, start_index=0)
+            # Audio is a fixed conditioning context, and the original Stage 2
+            # audio state (not the Stage 3 result) is decoded and emitted.
+            stage_3_audio_input = audio_state.latent.clone()
+            # Independent noise streams avoid perturbing the original generator,
+            # including the seed used by the final video VAE.
+            stage_3_noiser = GaussianNoiser(generator=torch.Generator(device=self.device).manual_seed((int(seed) + 20000) % (2**63)))
+            stage_3_ancestral = torch.Generator(device=self.device).manual_seed((int(seed) + 30000) % (2**63))
+            if set_progress_status is not None:
+                set_progress_status("Native MSR latent regeneration")
+            if callback is not None:
+                callback(-1, None, True, override_num_inference_steps=stage_3_steps, pass_no=3)
+            print(f"[LTX25_MSR_LATENT] input={tuple(source_latent.shape)} sigmas={list(LATENT_SIGMAS)} anchor=first-latent audio=frozen vae_roundtrips=0", flush=True)
+
+            # The high-resolution Stage 2 shape is also used for Stage 3.
+            # Reuse the same V100 stage2 kernel policy and risk guards.
+            @scoped_denoising_stage("stage2")
+            def denoising_loop_stage3(sigmas, video_state, audio_state, stepper, preview_tools=None):
+                return euler_denoising_loop(
+                    sigmas=sigmas, video_state=video_state, audio_state=audio_state,
+                    stepper=stepper,
+                    denoise_fn=simple_denoising_func(
+                        video_context=video_context, audio_context=audio_context,
+                        transformer=transformer, alt_guidance_scale=1.0,
+                        video_context_mask_builder=video_context_mask_builder,
+                        audio_context_mask_builder=audio_context_mask_builder,
+                    ),
+                    interrupt_check=interrupt_check, callback=callback, preview_tools=preview_tools,
+                    pass_no=3, transformer=transformer, ancestral_noise_generator=stage_3_ancestral,
+                )
+
+            torch.cuda.synchronize(self.device)
+            stage_3_start = time.monotonic()
+            regenerated, regenerated_audio = denoise_audio_video(
+                output_shape=stage_2_output_shape, conditionings=anchor_conditionings,
+                audio_conditionings=[], noiser=stage_3_noiser, sigmas=stage_3_sigmas,
+                stepper=EulerAncestralDiffusionStep(), denoising_loop_fn=denoising_loop_stage3,
+                components=self.pipeline_components, dtype=dtype, device=self.device,
+                noise_scale=stage_3_sigmas[0], audio_noise_scale=0.0,
+                initial_video_latent=source_latent, initial_audio_latent=stage_3_audio_input,
+                freeze_audio=True, skip_audio=False,
+            )
+            if regenerated is None or regenerated_audio is None or (interrupt_check is not None and interrupt_check()):
+                return None, None
+            if (regenerated.latent.shape != source_latent.shape
+                    or not torch.isfinite(regenerated.latent).all().item()
+                    or not torch.equal(regenerated.latent[:, :, :1], anchor)):
+                raise RuntimeError("Native MSR produced invalid latents or changed the fixed first-frame anchor")
+            video_state = regenerated
+            del regenerated, regenerated_audio, stage_3_audio_input, source_latent, anchor, anchor_conditionings
+            torch.cuda.synchronize(self.device)
+            print(f"[LTX25_MSR_LATENT] completed seconds={time.monotonic()-stage_3_start:.3f} anchor=verified audio=original", flush=True)
+            if bench_transformer:
+                stage3_transformer_ms, stage3_transformer_calls = transformer.consume()
+                total_transformer_ms += stage3_transformer_ms
+                total_transformer_calls += stage3_transformer_calls
+                print("[WAN2GP][LTX2][bench] transformer pass3: "
+                      f"{stage3_transformer_ms / 1000.0:.3f}s ({stage3_transformer_calls} calls)")
+        if bench_transformer:
+            print(
+                "[WAN2GP][LTX2][bench] transformer total: "
+                f"{total_transformer_ms / 1000.0:.3f}s ({total_transformer_calls} calls)"
+            )
 
         torch.cuda.synchronize()
         del transformer

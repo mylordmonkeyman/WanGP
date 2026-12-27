@@ -47,11 +47,22 @@ def prepare_followup(job, source, settings):
     frames = full.decode(source, info)
     scores = full.motion_scores(frames, info["width"], info["height"])
     windows = plan_windows(info["frames"])
+    mixed_steps = os.environ.get("WAN2GP_LTX25_MSR_ADAPTIVE_STEPS") == "1"
+    if mixed_steps:
+        from shared.utils.ltx25_msr_steps import plan_steps, POLICY
+        means, steps = plan_steps([scores[lo:hi] for lo, hi in windows])
+        print(f"[LTX25_MSR_STEPS_PLAN] means={means} steps={steps}", flush=True)
     anchors, paths, options, counts = {}, [], [], []
     for i, (lo, hi) in enumerate(windows, 1):
         path = job / f"window-{i:02d}"
         holds = adaptive_holds(scores[lo:hi], 73)
         expanded = prepare_window_raw(path, frames, info, lo, hi, holds, scores[lo:hi])
+        if mixed_steps:
+            manifest_path = path / "manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest.update(msr_steps=steps[i-1], msr_steps_policy=POLICY,
+                            msr_mean_motion=means[i-1])
+            full.write_json(manifest_path, manifest)
         digest = file_anchor_digest(path / "anchor.png")
         if digest in anchors:
             raise ValueError("Identical window anchors are ambiguous")
@@ -187,6 +198,9 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
                    msr_queue_wall_seconds=t3-t2, recovery_wall_seconds=time.monotonic()-t3,
                    total_wall_seconds=time.monotonic()-t0, checkpoint_instance_reused=True,
                    direct_windows=direct, window_capture_wall_seconds=sink.seconds if direct else None)
+    if os.environ.get("WAN2GP_LTX25_MSR_ADAPTIVE_STEPS") == "1":
+        metrics["msr_steps"] = [json.loads((path / "manifest.json").read_text())["msr_steps"] for path in paths]
+        metrics["msr_steps_policy"] = "relative_mean_motion_v1"
     full.write_json(job / "benchmark.json", metrics)
     print("[LTX25_MSR_CHAIN]", json.dumps(metrics), flush=True)
     return True

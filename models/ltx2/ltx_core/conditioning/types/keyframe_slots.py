@@ -17,8 +17,9 @@ class VideoGeneratedKeyframeSlots(ConditioningItem):
     for keyframe-aware decoding. Must be the last conditioning item so the recorded token range stays valid.
     """
 
-    def __init__(self, pixel_frame_indices: list[int]):
+    def __init__(self, pixel_frame_indices: list[int], initial_keyframes: torch.Tensor | None = None):
         self.pixel_frame_indices = tuple(int(index) for index in pixel_frame_indices)
+        self.initial_keyframes = initial_keyframes
 
     def apply_to(self, latent_state: LatentState, latent_tools: VideoLatentTools) -> LatentState:
         frame_shape = latent_tools.target_shape._replace(frames=1)
@@ -33,12 +34,24 @@ class VideoGeneratedKeyframeSlots(ConditioningItem):
             slot[:, 0] /= latent_tools.fps
             slot_positions.append(slot)
         new_tokens = tokens_per_keyframe * len(self.pixel_frame_indices)
-        slot_tokens = latent.new_zeros((latent.shape[0], new_tokens, latent.shape[2]))
+        if self.initial_keyframes is None:
+            slot_tokens = latent.new_zeros((latent.shape[0], new_tokens, latent.shape[2]))
+        else:
+            expected = (frame_shape.batch, frame_shape.channels, len(self.pixel_frame_indices), frame_shape.height, frame_shape.width)
+            if tuple(self.initial_keyframes.shape) != expected:
+                raise ValueError(f"Invalid generated keyframe seed: {self.initial_keyframes.shape}, expected {expected}")
+            # Patchify planes individually to guarantee slot-major token order.
+            slot_tokens = torch.cat([
+                latent_tools.patchifier.patchify(self.initial_keyframes[:, :, i:i+1])
+                for i in range(len(self.pixel_frame_indices))
+            ], dim=1).to(latent)
+            if tuple(slot_tokens.shape) != (latent.shape[0], new_tokens, latent.shape[2]):
+                raise ValueError("Invalid generated keyframe token layout")
         return LatentState(
             latent=torch.cat([latent, slot_tokens], dim=1),
             denoise_mask=torch.cat([latent_state.denoise_mask, latent_state.denoise_mask.new_ones((latent.shape[0], new_tokens, 1))], dim=1),
             positions=torch.cat([latent_state.positions, *slot_positions], dim=2),
-            clean_latent=torch.cat([latent_state.clean_latent, torch.zeros_like(slot_tokens)], dim=1),
+            clean_latent=torch.cat([latent_state.clean_latent, slot_tokens.clone()], dim=1),
             keyframes_mask=torch.cat([latent_state.keyframes_mask, latent_state.keyframes_mask.new_ones((latent.shape[0], new_tokens, 1))], dim=1),
             generated_keyframe_layout=GeneratedKeyframeLayout(self.pixel_frame_indices, tokens_per_keyframe, latent.shape[1]),
         )

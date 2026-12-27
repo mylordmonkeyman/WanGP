@@ -164,6 +164,11 @@ def run_chain(queue, state, args, config, parse_settings, process, get_model):
     if os.environ.get("WAN2GP_LTX25_MSR_ROI") and (
             not direct or os.environ.get("WAN2GP_LTX25_MSR_ADAPTIVE_STEPS") == "1"):
         raise ValueError("MSR ROI requires direct window capture and the two-step schedule")
+    request = os.environ.get("WAN2GP_LTX25_MSR_ROI")
+    if request and request != "auto":
+        from shared.utils.ltx25_msr_roi import select_box
+        width, height = (int(v)//64*64 for v in settings["resolution"].split("x"))
+        select_box(request, None, width, height)
     t0 = time.monotonic()
     state["gen"]["_ltx25_msr_retain"] = True
     try:

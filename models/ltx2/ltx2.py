@@ -1891,6 +1891,16 @@ class LTX2:
                 return self.pipeline(**pipeline_kwargs)
 
         msr_init_video = os.environ.get("WAN2GP_LTX25_MSR_INIT_VIDEO")
+        msr_queue_manifest = os.environ.get("WAN2GP_LTX25_MSR_QUEUE_MANIFEST")
+        if msr_queue_manifest:
+            if msr_init_video or image_start is None or not torch.is_tensor(image_start):
+                raise ValueError("MSR queue requires a tensor first-frame anchor and no single-video override")
+            from shared.utils.ltx25_msr_queue import resolve_source
+            anchor = image_start.detach().cpu()
+            if anchor.is_floating_point():
+                anchor = anchor.float()
+            msr_init_video, digest = resolve_source(msr_queue_manifest, anchor.numpy())
+            print(f"[LTX25_MSR_QUEUE] {digest} {msr_init_video}", flush=True)
         if msr_init_video:
             msr_lora = "LTX-2.5-Licon-MSR-V1_bf16.safetensors"
             if (self.base_model_type != "ltx2_25_22B" or not distill

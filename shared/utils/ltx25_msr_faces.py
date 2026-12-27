@@ -154,3 +154,48 @@ def scan_faces(frames,width,height,prompt,allow_skip=False):
         result=dict(policy=POLICY,route="full",box=None,reason=f"detector unavailable: {type(exc).__name__}: {exc}")
     result["scan_seconds"]=time.monotonic()-start
     return result
+
+
+def scan_source_faces(source,frames,width,height,prompt,allow_skip=False):
+    """Optional isolated OpenCV worker; never alter the parent import environment.
+
+    A separate package target supports WanGP installs with OpenCV 5, where
+    Haar classifiers are no longer exposed. Only this child sees the target.
+    """
+    import json
+    import os
+    import subprocess
+    import sys
+
+    target=os.environ.get("WAN2GP_LTX25_MSR_FACE_PYTHONPATH")
+    if not target:
+        return scan_faces(frames,width,height,prompt,allow_skip)
+    start=time.monotonic()
+    try:
+        target=Path(target).resolve(strict=True)
+        if not target.is_dir():
+            raise ValueError("face detector package target is not a directory")
+        env=dict(os.environ)
+        env["PYTHONPATH"]=str(target)+(os.pathsep+env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        args=[sys.executable,"-m","scripts.ltx25_msr_face_probe","--video",
+              str(Path(source).resolve(strict=True)),"--prompt="+(prompt or "")]
+        if not allow_skip:
+            args.append("--no-skip")
+        p=subprocess.run(args,env=env,capture_output=True,text=True,check=True,timeout=90)
+        result=json.loads(p.stdout)
+        if (not isinstance(result,dict) or result.get("policy")!=POLICY
+                or result.get("route") not in ("roi","full","skip")
+                or (result["route"]=="skip" and (not allow_skip or not prompt or HUMAN_WORDS.search(prompt)))
+                or not isinstance(result.get("reason"),str)):
+            raise ValueError("invalid isolated face worker decision")
+        if result["route"]=="roi":
+            from shared.utils.ltx25_msr_roi import validate_box
+            result["box"]=validate_box(result["box"],width,height)
+        elif result.get("box") is not None:
+            raise ValueError("unexpected isolated worker crop")
+        result["isolated_worker"]=True
+    except Exception as exc:
+        result=dict(policy=POLICY,route="full",box=None,isolated_worker=True,
+                    reason=f"isolated face detector failed: {type(exc).__name__}: {exc}")
+    result["worker_wall_seconds"]=time.monotonic()-start
+    return result

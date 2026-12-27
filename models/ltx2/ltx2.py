@@ -1890,6 +1890,14 @@ class LTX2:
             with ltx25_integration.generation_scope(self._v100_binding, self.device), pipeline_context:
                 return self.pipeline(**pipeline_kwargs)
 
+        msr_init_video = os.environ.get("WAN2GP_LTX25_MSR_INIT_VIDEO")
+        if msr_init_video:
+            msr_lora = "LTX-2.5-Licon-MSR-V1_bf16.safetensors"
+            if (self.base_model_type != "ltx2_25_22B" or not distill
+                    or not isinstance(self.pipeline, DistilledPipeline) or not skip_stage_2
+                    or hdr_transform or image_start is None or image_end is not None
+                    or not any(os.path.basename(str(p)) == msr_lora for p in (loras_selected or []))):
+                raise ValueError("WAN2GP_LTX25_MSR_INIT_VIDEO requires LTX 2.5 distilled, single stage, first-frame image and the WanGP MSR V1 LoRA")
         if hdr_transform == "acescct":
             pipeline_output = convert_sdr_to_hdr(self.model, self.video_encoder, self.video_decoder, self.pipeline.pipeline_components, self.device, input_frames, prefix_frames_count if images else 0, images, hdr_scene_context[0], int(frame_num), target_height, target_width, float(fps), int(seed), tiling_config=tiling_config, loras_slists=loras_slists, callback=callback, set_progress_status=set_progress_status, interrupt_check=interrupt_check, custom_sigmas=custom_sigmas), None
         elif isinstance(self.pipeline, TI2VidTwoStagesPipeline):
@@ -1953,6 +1961,8 @@ class LTX2:
             )
         else:
             distilled_kwargs = {}
+            if msr_init_video:
+                distilled_kwargs["msr_init_video"] = msr_init_video
             if distill:
                 distilled_kwargs.update(
                     {

@@ -1,0 +1,132 @@
+"""Opt-in single-process T2V -> adaptive MSR qualification.
+
+Keeps the original encoded video as the exact MSR input, and uses the ordinary
+WanGP queue/LoRA loader. This avoids a second checkpoint load without changing
+the denoising algorithm. CLI only; no UI or global defaults changed.
+"""
+import json
+import os
+from pathlib import Path
+import time
+import weakref
+
+from scripts import ltx25_motion_desmear as full
+from scripts.ltx25_msr_full import (adaptive_holds, plan_windows, prepare_window_raw,
+                                   recover_raw, fuse_windows)
+from scripts.ltx25_msr_test import MODEL, LORA
+from shared.utils.ltx25_msr_queue import file_anchor_digest
+
+
+def validate_source_settings(settings):
+    if (not isinstance(settings, dict) or settings.get("model_type") != MODEL
+            or settings.get("image_mode", 0) != 0
+            or settings.get("video_length") != 121
+            or settings.get("resolution") not in ("832x480", "832x448")
+            or type(settings.get("seed")) is not int or settings["seed"] < 0
+            or settings.get("num_inference_steps") != 8
+            or settings.get("repeat_generation", 1) != 1):
+        raise ValueError("MSR chain currently requires one seeded LTX 2.5 distilled T2V task, 121 frames, 832x480 or 832x448, 8 steps")
+    forbidden = ("activated_loras", "image_start", "image_end", "image_prompt_type",
+                 "video_prompt_type", "audio_prompt_type", "spatial_upsampling",
+                 "temporal_upsampling", "postprocess_audio", "custom_sigmas",
+                 "overrides", "skip_steps_cache_type", "alt_prompt")
+    if any(settings.get(k) for k in forbidden):
+        raise ValueError("MSR chain does not support other guides, LoRAs, custom schedules or postprocessing")
+    if not settings.get("prompt") or settings.get("output_filename") != "msr-source":
+        raise ValueError("MSR chain requires a prompt and output_filename=msr-source")
+
+
+def prepare_followup(job, source, settings):
+    info = full.probe(source, limit=121)
+    if (info["frames"] != 121 or info["fps"] != "24" or info["audio_streams"] != 1
+            or info["width"] != 832 or info["height"] not in (448, 480)):
+        raise ValueError("Unexpected source geometry/audio; MSR chain stopped")
+    frames = full.decode(source, info)
+    scores = full.motion_scores(frames, info["width"], info["height"])
+    windows = plan_windows(info["frames"])
+    anchors, paths, options, counts = {}, [], [], []
+    for i, (lo, hi) in enumerate(windows, 1):
+        path = job / f"window-{i:02d}"
+        holds = adaptive_holds(scores[lo:hi], 73)
+        expanded = prepare_window_raw(path, frames, info, lo, hi, holds, scores[lo:hi])
+        digest = file_anchor_digest(path / "anchor.png")
+        if digest in anchors:
+            raise ValueError("Identical window anchors are ambiguous")
+        anchors[digest] = str((path / "source-rgb.npy").relative_to(job))
+        # Same settings as the qualified adaptive MSR, not the source T2V settings.
+        opt = dict(settings, model_type=MODEL, image_mode=0, image_prompt_type="S",
+                   image_start=str(path / "anchor.png"), image_end=None,
+                   video_prompt_type="", audio_prompt_type="", input_video_strength=1.0,
+                   resolution=f"{info['width']}x{info['height']}",
+                   video_length=expanded["frames"], force_fps=info["fps"],
+                   guidance_phases=1, num_inference_steps=8, custom_sigmas="",
+                   guidance_scale=1.0, audio_guidance_scale=1.0,
+                   activated_loras=[LORA], loras_multipliers="1",
+                   spatial_upsampling="", temporal_upsampling="", repeat_generation=1,
+                   postprocess_audio="", output_filename=f"msr-{path.name}")
+        full.write_json(path / "settings.json", opt)
+        paths.append(path)
+        options.append(opt)
+        counts.append(expanded["frames"])
+    full.write_json(job / "anchor-manifest.json", dict(version=1, anchors=anchors))
+    full.write_json(job / "queue.json", options)
+    return info, windows, paths, counts
+
+
+def run_chain(queue, state, args, config, parse_settings, process, get_model):
+    """Called only by the CLI after ordinary initial settings parsing."""
+    if (not args.offline or not args.output_dir or len(queue) != 1
+            or not args.process.lower().endswith(".json")
+            or not config.get("keep_models_loaded") or config.get("keep_loras_loaded") != "on"
+            or config.get("enabled_plugins") or config.get("preload_model_policy")
+            or any(os.environ.get(k) for k in ("WAN2GP_LTX25_MSR_INIT_VIDEO",
+                                              "WAN2GP_LTX25_MSR_QUEUE_MANIFEST"))):
+        raise ValueError("MSR chain requires one offline task, a dedicated output directory, retained models/LoRAs and no plugins, preload or other MSR override")
+    settings = json.loads(Path(args.process).read_text())
+    validate_source_settings(settings)
+    job = Path(args.output_dir).resolve(strict=True)
+    if any(job.iterdir()):
+        raise ValueError("MSR chain requires an empty output directory")
+    t0 = time.monotonic()
+    state["gen"]["_ltx25_msr_retain"] = True
+    try:
+        if not process(queue, state, retain_for_followup=True) or state["gen"].get("abort"):
+            return False
+    finally:
+        state["gen"].pop("_ltx25_msr_retain", None)
+    source = job / "msr-source.mp4"
+    if not source.is_file():
+        raise RuntimeError("Original T2V did not produce msr-source.mp4")
+    if get_model() is None:
+        raise RuntimeError("Initial generation did not retain the loaded model")
+    loaded = weakref.ref(get_model())
+    t1 = time.monotonic()
+    info, windows, paths, counts = prepare_followup(job, source, settings)
+    followup, error = parse_settings(str(job / "queue.json"), state)
+    if error or len(followup or []) != len(paths):
+        raise RuntimeError(f"MSR follow-up validation failed: {error}")
+    t2 = time.monotonic()
+    env = "WAN2GP_LTX25_MSR_QUEUE_MANIFEST"
+    os.environ[env] = str(job / "anchor-manifest.json")
+    try:
+        if not process(followup, state) or state["gen"].get("abort"):
+            return False
+    finally:
+        os.environ.pop(env, None)
+    t3 = time.monotonic()
+    if loaded() is None or get_model() is not loaded():
+        raise RuntimeError("Checkpoint instance changed during MSR; reuse was not demonstrated")
+    print("[LTX25_MSR_CHAIN] transformer model instance reused", flush=True)
+    clips = [recover_raw(path, job / f"msr-{path.name}.mp4") for path in paths]
+    fused = fuse_windows(info["frames"], windows, clips)
+    result = job / "msr-adaptive-chained.mp4"
+    full.encode(result, fused, range(info["frames"]), info, source)
+    if full.probe(result, limit=121) != info:
+        raise RuntimeError("Chained MSR output validation failed")
+    metrics = dict(source_info=info, windows=windows, expanded_frames=counts,
+                   source_wall_seconds=t1-t0, preparation_wall_seconds=t2-t1,
+                   msr_queue_wall_seconds=t3-t2, recovery_wall_seconds=time.monotonic()-t3,
+                   total_wall_seconds=time.monotonic()-t0, checkpoint_instance_reused=True)
+    full.write_json(job / "benchmark.json", metrics)
+    print("[LTX25_MSR_CHAIN]", json.dumps(metrics), flush=True)
+    return True

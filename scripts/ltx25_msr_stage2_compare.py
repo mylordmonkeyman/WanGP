@@ -1,4 +1,4 @@
-"""Cold-process A/B comparison of existing per-stage MSR LoRA schedules."""
+"""Cold-process A/B comparison of integrated Stage 2 and native Stage 3 MSR."""
 import argparse
 import json
 import os
@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from shared.utils.ltx25_msr_stage2 import CASES, LORA, MODE_ENV
+from shared.utils.ltx25_msr_stage2 import CASES, LORA, MODE_ENV, LATENT_SIGMAS
 from scripts import ltx25_motion_desmear as video
 
 MODEL = "ltx2_25_22B_distilled"
@@ -36,15 +36,26 @@ def settings_for(base, mode):
 
 def verify_log(log,mode):
     expected1="[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]"
-    expected2={"control":"[0.0, 0.0, 0.0]","all":"[1.0, 1.0, 1.0]","late":"[0.0, 1.0, 1.0]"}[mode]
-    for phase,schedule in ((1,expected1),(2,expected2)):
+    expected2={"control":"[0.0, 0.0, 0.0]","all":"[1.0, 1.0, 1.0]","late":"[0.0, 1.0, 1.0]","latent":"[0.0, 0.0, 0.0]"}[mode]
+    stages = [(1,expected1),(2,expected2)]
+    if mode == "latent":
+        stages.append((3, str([1.0]*(len(LATENT_SIGMAS)-1))))
+        if (log.count(f"sigmas={list(LATENT_SIGMAS)} anchor=first-latent audio=frozen vae_roundtrips=0") != 1
+                or log.count("anchor=verified audio=original") != 1):
+            raise RuntimeError("Native Stage 3 latent-only completion not verified")
+    elif "[LTX25_MSR_LATENT]" in log:
+        raise RuntimeError("Unexpected native Stage 3 in a Stage 2/control run")
+    for phase,schedule in stages:
         if log.count(f"[LTX25_MSR_STAGE2_TEST] case={mode} stage={phase} schedule={schedule}")!=1:
             raise RuntimeError(f"{mode}: stage {phase} schedule not verified")
     if "Queue completed: 1/1 tasks" not in log or "[ERROR]" in log:
         raise RuntimeError(f"{mode}: generation failed")
-    counts = re.findall(r"transformer pass([12]): ([0-9.]+)s \((\d+) calls\)",log)
-    if [(stage,n) for stage,_,n in counts] != [("1","8"),("2","3")]:
-        raise RuntimeError(f"{mode}: expected exactly eight and three transformer calls; found {counts}")
+    counts = re.findall(r"transformer pass([123]): ([0-9.]+)s \((\d+) calls\)",log)
+    expected_counts = [("1","8"),("2","3")]
+    if mode == "latent":
+        expected_counts.append(("3", str(len(LATENT_SIGMAS)-1)))
+    if [(stage,n) for stage,_,n in counts] != expected_counts:
+        raise RuntimeError(f"{mode}: expected transformer calls {expected_counts}; found {counts}")
     return {f"stage{stage}_transformer_seconds":float(seconds) for stage,seconds,_ in counts}
 
 
@@ -96,9 +107,12 @@ def main():
     parser.add_argument("--output-dir",type=Path,required=True)
     parser.add_argument("--gpu-uuid",required=True)
     parser.add_argument("--execute",action="store_true")
+    parser.add_argument("--cases", nargs="+", choices=tuple(CASES), default=CASES_EXPECTED)
     a=parser.parse_args()
     if not a.execute or not re.fullmatch(r"GPU-[0-9a-fA-F-]{36}",a.gpu_uuid):
         parser.error("Explicit --execute and full GPU UUID required")
+    if len(set(a.cases)) != len(a.cases):
+        parser.error("Duplicate comparison cases")
     base=json.loads(a.settings.read_text())
     settings_for(base,"control")
     cfg=a.config.resolve(strict=True)
@@ -108,7 +122,7 @@ def main():
     results=[]
     job=a.output_dir.resolve()
     job.mkdir(parents=True,exist_ok=False)
-    for mode in CASES_EXPECTED:
+    for mode in a.cases:
         results.append(run_case(job,base,cfg,mode,a.gpu_uuid))
         video.write_json(job/"benchmark.json",results)
     print(json.dumps(results,indent=2))

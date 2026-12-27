@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from shared.utils.ltx25_msr_stage2 import CASES, LORA, MODE_ENV, LATENT_SIGMAS
+from shared.utils.ltx25_msr_stage2 import CASES, LORA, MODE_ENV, LATENT_SIGMAS, DFR_CASES, DFR_LORA, DFR_POSITIONS, adapter_for
 from scripts import ltx25_motion_desmear as video
 
 MODEL = "ltx2_25_22B_distilled"
@@ -29,14 +29,17 @@ def settings_for(base, mode):
                "alt_prompt")
     if any(base.get(k) for k in forbidden) or base.get("repeat_generation",1)!=1:
         raise ValueError("Comparison requires unmodified base T2V settings")
+    if base.get("config"):
+        raise ValueError("Comparison requires the default VAE unless explicitly selected by the case")
     return dict(base,guidance_phases=2,force_fps="24",repeat_generation=1,
-                activated_loras=[] if mode=="control" else [LORA],
-                loras_multipliers=CASES[mode],output_filename=mode)
+                activated_loras=[] if mode=="control" else [adapter_for(mode)],
+                loras_multipliers=CASES[mode],output_filename=mode,
+                config="vae=NAD Diffusion Decoder" if mode=="dfr-nad" else "")
 
 
 def verify_log(log,mode):
     expected1="[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]"
-    expected2={"control":"[0.0, 0.0, 0.0]","all":"[1.0, 1.0, 1.0]","late":"[0.0, 1.0, 1.0]","latent":"[0.0, 0.0, 0.0]"}[mode]
+    expected2={"control":"[0.0, 0.0, 0.0]","all":"[1.0, 1.0, 1.0]","late":"[0.0, 1.0, 1.0]","latent":"[0.0, 0.0, 0.0]","dfr":"[0.5, 0.5, 0.5]","dfr-nad":"[0.5, 0.5, 0.5]"}[mode]
     stages = [(1,expected1),(2,expected2)]
     if mode == "latent":
         stages.append((3, str([1.0]*(len(LATENT_SIGMAS)-1))))
@@ -45,6 +48,16 @@ def verify_log(log,mode):
             raise RuntimeError("Native Stage 3 latent-only completion not verified")
     elif "[LTX25_MSR_LATENT]" in log:
         raise RuntimeError("Unexpected native Stage 3 in a Stage 2/control run")
+    if mode in DFR_CASES:
+        decoder = "nad-keyframes" if mode == "dfr-nad" else "standard"
+        for marker in (f"[LTX25_DFR] stage=1 positions={list(DFR_POSITIONS)}",
+                       "[LTX25_DFR] stage=1 planes=5 verified",
+                       "[LTX25_DFR] stage=2 reference=half-res downscale=2 seeded_planes=5 sampler=ancestral",
+                       f"[LTX25_DFR] stage=2 planes=5 verified decode={decoder} audio=stage1"):
+            if log.count(marker) != 1:
+                raise RuntimeError(f"DFR marker not verified: {marker}")
+    elif "[LTX25_DFR]" in log:
+        raise RuntimeError("Unexpected DFR outside DFR comparison")
     for phase,schedule in stages:
         if log.count(f"[LTX25_MSR_STAGE2_TEST] case={mode} stage={phase} schedule={schedule}")!=1:
             raise RuntimeError(f"{mode}: stage {phase} schedule not verified")
@@ -119,6 +132,15 @@ def main():
     config=json.loads((cfg/"wgp_config.json").read_text())
     if config.get("enabled_plugins") or config.get("preload_model_policy"):
         parser.error("Use a qualification config with plugins/preload disabled")
+    if any(mode in DFR_CASES for mode in a.cases):
+        from safetensors import safe_open
+        lora_path = Path(config.get("loras_root", "loras")) / "ltx2" / DFR_LORA
+        if not lora_path.is_file():
+            parser.error(f"DFR detailing adapter not found: {lora_path}")
+        with safe_open(str(lora_path), framework="pt", device="cpu") as f:
+            metadata = f.metadata() or {}
+        if str(metadata.get("reference_downscale_factor", "")) != "2":
+            parser.error(f"DFR requires reference_downscale_factor=2 in adapter metadata; got {metadata.get('reference_downscale_factor')!r}")
     results=[]
     job=a.output_dir.resolve()
     job.mkdir(parents=True,exist_ok=False)

@@ -5,7 +5,15 @@ from shared.utils.loras_mutipliers import expand_slist
 
 MODE_ENV = "WAN2GP_LTX25_MSR_STAGE2_TEST"
 LORA = "LTX-2.5-Licon-MSR-V1_bf16.safetensors"
-CASES = {"control": "", "all": "0;1", "late": "0;0,1,1", "latent": "0;1"}
+DFR_LORA = "ltx-2.5-22b-ic-lora-pixel-spatial-upscaler-x2-1.0.safetensors"
+DFR_CASES = ("dfr", "dfr-nad")
+DFR_POSITIONS = (24, 48, 72, 96, 120)
+CASES = {"control": "", "all": "0;1", "late": "0;0,1,1", "latent": "0;1",
+         "dfr": "0;0.5", "dfr-nad": "0;0.5"}
+
+
+def adapter_for(mode):
+    return DFR_LORA if mode in DFR_CASES else LORA
 LATENT_SIGMAS = (0.725, 0.421875, 0.0)
 
 
@@ -22,7 +30,7 @@ def validate_loaded(mode, loras_selected, adapter_count):
     if mode not in CASES:
         raise ValueError("Unsupported integrated MSR test case")
     files = [os.path.basename(str(p)) for p in (loras_selected or [])]
-    expected = [] if mode == "control" else [LORA]
+    expected = [] if mode == "control" else [adapter_for(mode)]
     if files != expected or adapter_count != len(expected):
         raise ValueError(f"Integrated MSR {mode}: expected {expected} and {len(expected)} loaded adapters; got {files}, {adapter_count}")
 
@@ -41,7 +49,8 @@ def verify_stage(mode, slists, phase, steps):
     if isinstance(actual,(int,float)):
         actual = [float(actual)]*steps
     expected = ([0.0]*steps if phase == 1 or (mode == "latent" and phase == 2) else
-                [1.0]*steps if mode in ("all", "latent") else [0.0,1.0,1.0])
+                [1.0]*steps if mode in ("all", "latent") else
+                [0.5]*steps if mode in DFR_CASES else [0.0,1.0,1.0])
     if actual != expected:
         raise ValueError(f"Integrated MSR {mode}, stage {phase}: {actual} != {expected}")
     return actual

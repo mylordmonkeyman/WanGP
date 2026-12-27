@@ -53,8 +53,8 @@ def prepare_followup(job, source, settings):
         from shared.utils.ltx25_msr_roi import select_box, crop_frames
         decision = None
         if request in ("auto", "auto-skip"):
-            from shared.utils.ltx25_msr_faces import scan_faces
-            decision = scan_faces(frames, info["width"], info["height"],
+            from shared.utils.ltx25_msr_faces import scan_source_faces
+            decision = scan_source_faces(source, frames, info["width"], info["height"],
                                   settings.get("prompt", ""), allow_skip=request=="auto-skip")
             box, reason = decision["box"], decision["reason"]
         else:

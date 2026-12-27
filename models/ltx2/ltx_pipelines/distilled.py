@@ -1,6 +1,10 @@
 from shared.utils.phase_progress import control_video_encoding
 from shared.utils.tiled_fusion import TiledFusionPlan
 import logging
+import json
+import subprocess
+from fractions import Fraction
+from pathlib import Path
 import os
 import time
 from collections.abc import Callable, Iterator
@@ -184,6 +188,33 @@ class _TransformerBenchWrapper:
         self._cpu_total_ms = 0.0
         self._cpu_calls = 0
         return total_ms, calls
+
+
+def _load_msr_regen_pixels(path, width, height, frames, fps):
+    """Bounded, exact-geometry input for the opt-in MSR latent regeneration."""
+    if not (9 <= frames <= 97 and (frames - 1) % 8 == 0
+            and width % 32 == height % 32 == 0
+            and 0 < width * height <= 832 * 480):
+        raise ValueError("MSR regeneration requires 9-97 frames (8n+1), at most 832x480 pixels total, aligned to 32")
+    path = str(Path(path).resolve(strict=True))
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
+         "-show_entries", "stream=width,height,nb_read_frames,avg_frame_rate,r_frame_rate",
+         "-of", "json", path], check=True, capture_output=True, text=True)
+    stream = json.loads(probe.stdout)["streams"][0]
+    if ((int(stream["width"]), int(stream["height"]), int(stream["nb_read_frames"]))
+            != (width, height, frames)
+            or Fraction(stream["avg_frame_rate"]) != Fraction(str(fps))
+            or Fraction(stream["r_frame_rate"]) != Fraction(str(fps))):
+        raise ValueError("MSR input geometry, frame count or FPS does not match generation settings")
+    decoded = subprocess.run(
+        ["ffmpeg", "-v", "error", "-xerror", "-i", path, "-map", "0:v:0",
+         "-an", "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo",
+         "-frames:v", str(frames), "pipe:1"], check=True, capture_output=True).stdout
+    if len(decoded) != frames * height * width * 3:
+        raise ValueError("MSR input decode size mismatch")
+    return torch.frombuffer(bytearray(decoded), dtype=torch.uint8).reshape(
+        frames, height, width, 3).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
 
 
 class DistilledPipeline:
@@ -616,6 +647,7 @@ class DistilledPipeline:
         ltx2_22B_class: bool = False,
         use_ancestral_sampler: bool = False,
         layout_to_render: bool = False,
+        msr_init_video: str | None = None,
     ) -> tuple[Iterator[torch.Tensor], torch.Tensor]:
         joyai_echo = self._joyai_echo or {}
         return_joyai_memory = bool(joyai_echo.get("return_latents"))
@@ -785,6 +817,25 @@ class DistilledPipeline:
         stage_1_sigmas = torch.Tensor(DISTILLED_SIGMA_VALUES).to(self.device)
         if custom_sigmas and custom_sigmas[0] is not None:
             stage_1_sigmas = torch.tensor([*custom_sigmas[0], 0.0], dtype=torch.float32, device=self.device)
+        initial_video_latent = None
+        if msr_init_video:
+            if (not skip_stage_2 or not use_ancestral_sampler or not ltx2_22B_class
+                    or len(images) != 1 or images[0][1] != 0 or images[0][2] != 1.0
+                    or guiding_images or video_conditioning or frozen_video_conditioning is not None
+                    or hdr_transform or layout_to_render or editanything_ref_images
+                    or masking_source or joyai_echo):
+                raise ValueError("MSR regeneration requires single-stage LTX 2.5 distilled with one full-strength first-frame anchor and no other guides")
+            if set_progress_status is not None:
+                set_progress_status("MSR source video VAE encoding")
+            pixels = _load_msr_regen_pixels(msr_init_video, width, height, num_frames, frame_rate)
+            with control_video_encoding():
+                initial_video_latent = vae_encode_video(
+                    pixels, video_encoder, tiling_config, device=self.device, dtype=dtype
+                ).to(device=self.device, dtype=dtype)
+            del pixels
+            stage_1_sigmas = torch.tensor([0.725, 0.421875, 0.0], dtype=torch.float32, device=self.device)
+            print("[LTX25_MSR_REGEN] initial video latent", tuple(initial_video_latent.shape),
+                  "sigmas=[0.725, 0.421875, 0.0], Euler ancestral, first-frame anchor", flush=True)
         pass_no = stage_1_pass_no
         if loras_slists is not None:
             stage_1_steps = len(stage_1_sigmas) - 1
@@ -918,6 +969,7 @@ class DistilledPipeline:
             dtype=dtype,
             device=self.device,
             noise_scale=stage_1_sigmas[0],
+            initial_video_latent=initial_video_latent,
             mask_context=mask_context,
             skip_audio=skip_audio,
         )

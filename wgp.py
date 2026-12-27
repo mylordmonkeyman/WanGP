@@ -9997,7 +9997,7 @@ def generate_media(
 
     if not trans2 is None:
        trans2.cache = None
-    if keeps_models_loaded(model_def) and (gen.get("abort", False) or queued_model_type_after(gen, task) != model_type):
+    if keeps_models_loaded(model_def) and (gen.get("abort", False) or (queued_model_type_after(gen, task) != model_type and not gen.get("_ltx25_msr_retain", False))):
         offloadobj.unload_all()  # kept loaded only for the next queued task of the same model
  
     def remove_generation_files(audio_tracks=control_audio_tracks + source_audio_tracks, temp_filenames_list=temp_filenames_list):
@@ -10460,7 +10460,7 @@ class StatusLineStream:
         return getattr(self.stream, name)
 
 
-def process_tasks_cli(queue, state):
+def process_tasks_cli(queue, state, retain_for_followup=False):
     """Process queue tasks with console output for CLI mode. Returns True on success."""
     from shared.utils.thread_utils import AsyncStream, async_run_in
     import inspect
@@ -10574,7 +10574,8 @@ def process_tasks_cli(queue, state):
             notification_run.task_failed()
 
     gen["queue"] = []
-    release_ram_cache()  # the queue is done: the RAM a next generation of the same model would have reused goes back to the system
+    if not retain_for_followup:
+        release_ram_cache()  # final CLI queue is done
     elapsed = generation_clock(gen) - start_time
     print(f"\n{'='*50}")
     summary = f"Queue completed: {completed}/{total_tasks} tasks in {format_time(elapsed)}"
@@ -16043,7 +16044,11 @@ if __name__ == "__main__":
 
         try:
             sys.stdout = StatusLineStream(sys.stdout)
-            success = process_tasks_cli(queue, state)
+            if os.environ.get("WAN2GP_LTX25_MSR_CHAIN") == "1":
+                from scripts.ltx25_msr_chain import run_chain
+                success = run_chain(queue, state, args, server_config, _parse_settings_json, process_tasks_cli, lambda: wan_model)
+            else:
+                success = process_tasks_cli(queue, state)
             sys.exit(0 if success else 1)
         except KeyboardInterrupt:
             print("\n\nAborted by user")
